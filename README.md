@@ -2,7 +2,17 @@
 
 KVM over IP through a single USB port. The device presents itself to the host as a DisplayLink monitor plus a keyboard and mouse, so there is no HDMI input or capture card, and the host needs only the DisplayLink driver.
 
-![UsbKVM illustration](./docs/images/UsbKVM-illustration.png)
+![A USB cable connects the host PC's front port to UsbKVM. A laptop on the same network displays the PC's desktop over Wi-Fi in a browser at usbkvm.local.](./docs/images/UsbKVM-illustration.png)
+
+## Cabling
+
+![JetKVM with external power uses Ethernet, HDMI and two USB cables. UsbKVM in the official Raspberry Pi Zero case uses one USB cable for video, input and power.](./docs/images/JetKVM-vs-UsbKVM.png)
+
+<sub>Front and rear views from [JetKVM](https://jetkvm.com/docs/devices/jetkvm).</sub>
+
+**JetKVM uses four cables** with [external power](https://jetkvm.com/blog/kickstarter-upgraded-hardware-faq). Ethernet connects it to the network, HDMI carries video, and the two USB cables carry input and power separately. If the host supplies power, you can skip the USB-C splitter and the second USB cable.
+
+**UsbKVM uses one USB cable** for video, keyboard and mouse input, and power. The Raspberry Pi Zero 2 W connects to the network over Wi-Fi.
 
 ## Features
 
