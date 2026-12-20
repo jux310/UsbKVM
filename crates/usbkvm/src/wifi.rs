@@ -842,18 +842,18 @@ mod tests {
     #[test]
     fn terse_lines() {
         assert_eq!(split_terse("a1:802-11-wireless:yes"), ["a1", "802-11-wireless", "yes"]);
-        assert_eq!(split_terse(r"Casa\:5G\\x"), [r"Casa:5G\x"]);
+        assert_eq!(split_terse(r"Home\:5G\\x"), [r"Home:5G\x"]);
         assert_eq!(split_terse(""), [""]);
     }
 
     #[test]
     fn rules() {
-        assert!(validate("Casa", "").is_none());
-        assert!(validate("Casa", "12345678").is_none());
-        assert!(validate("Casa", "1234567").is_some());
-        assert!(validate("Casa", &"a".repeat(64)).is_none());
-        assert!(validate("Casa", &"g".repeat(64)).is_some());
-        assert!(validate("Casa", "contraseña").is_some());
+        assert!(validate("Home", "").is_none());
+        assert!(validate("Home", "12345678").is_none());
+        assert!(validate("Home", "1234567").is_some());
+        assert!(validate("Home", &"a".repeat(64)).is_none());
+        assert!(validate("Home", &"g".repeat(64)).is_some());
+        assert!(validate("Home", "naïve-password").is_some());
         assert!(validate("", "12345678").is_some());
         assert!(validate(&"x".repeat(33), "12345678").is_some());
     }
@@ -948,7 +948,7 @@ esac
     #[cfg(unix)]
     #[tokio::test]
     async fn without_its_own_interface_the_access_point_goes_off_while_a_network_is_tried() {
-        let dir = fake_tools("ap", &[("list", ""), ("ssids", ""), ("device", "wlan0:wifi:disconnected:\n"), ("good", "Casa\n"), ("visible", "")]);
+        let dir = fake_tools("ap", &[("list", ""), ("ssids", ""), ("device", "wlan0:wifi:disconnected:\n"), ("good", "Home\n"), ("visible", "")]);
         let write = |name: &str, content: &str| std::fs::write(dir.join(name), content).unwrap();
         let read = |name: &str| std::fs::read_to_string(dir.join(name)).unwrap();
         let wifi =
@@ -971,35 +971,35 @@ esac
         assert_eq!(read("conf/wlan0/forwarding"), "0", "its clients get no route through the Pi");
 
         // A network it cannot join is forgotten, and the access point comes back.
-        let networks = wifi.add("Oficina", "12345678", true).await.unwrap();
-        assert_eq!(networks.iter().map(|n| n.ssid.as_str()).collect::<Vec<_>>(), ["Oficina"]);
+        let networks = wifi.add("Office", "12345678", true).await.unwrap();
+        assert_eq!(networks.iter().map(|n| n.ssid.as_str()).collect::<Vec<_>>(), ["Office"]);
         wait_until("the join failed", async || wifi.response(vec![]).join_error.is_some()).await;
         wait_until("the access point is back", async || on_ap()).await;
         assert!(wifi.networks().await.unwrap().is_empty());
-        assert!(wifi.response(vec![]).join_error.unwrap().contains("'Oficina'"));
+        assert!(wifi.response(vec![]).join_error.unwrap().contains("'Office'"));
 
         // One it joins stays.
-        wifi.add("Casa", "12345678", true).await.unwrap();
-        wait_until("it joined Casa", async || read("device") == "wlan0:wifi:connected:Casa\n").await;
+        wifi.add("Home", "12345678", true).await.unwrap();
+        wait_until("it joined Home", async || read("device") == "wlan0:wifi:connected:Home\n").await;
         wait_until("the access point is off", async || !wifi.response(vec![]).access_point).await;
-        assert_eq!(wifi.networks().await.unwrap()[0].ssid, "Casa");
+        assert_eq!(wifi.networks().await.unwrap()[0].ssid, "Home");
         assert_eq!(wifi.response(vec![]).join_error, None);
 
-        // Casa goes away: back to the access point, which leaves for it when it is in range again.
+        // Home goes away: back to the access point, which leaves for it when it is in range again.
         write("device", "wlan0:wifi:disconnected:\n");
         wait_until("the access point is on again", async || on_ap()).await;
         let scans = || read("calls").matches("--rescan yes").count();
-        wait_until("it scanned for Casa", async || scans() > 0).await;
+        wait_until("it scanned for Home", async || scans() > 0).await;
         wait_until("the access point is back after the scan", async || on_ap()).await;
-        write("visible", "Casa:80:WPA2:6\n");
-        wait_until("it joined Casa again", async || read("device") == "wlan0:wifi:connected:Casa\n").await;
+        write("visible", "Home:80:WPA2:6\n");
+        wait_until("it joined Home again", async || read("device") == "wlan0:wifi:connected:Home\n").await;
 
         // Removing the network in use answers first, forgets it a moment later, and the
         // access point comes up.
         write("list", &read("list").replace(":no\n", ":yes\n"));
         let networks = wifi.remove(&wifi.networks().await.unwrap()[0].id).await.unwrap();
         assert!(networks.is_empty());
-        wait_until("Casa is forgotten", async || wifi.networks().await.unwrap().is_empty()).await;
+        wait_until("Home is forgotten", async || wifi.networks().await.unwrap().is_empty()).await;
         write("device", "wlan0:wifi:disconnected:\n");
         wait_until("the access point is on after the removal", async || on_ap()).await;
 
@@ -1010,8 +1010,8 @@ esac
     #[cfg(unix)]
     #[tokio::test]
     async fn a_network_is_tried_while_the_access_point_stays_on() {
-        let visible = "Casa:80:WPA2:11\nOficina:60:WPA2:3\nUsbKVM:99::6\n:50:WPA2:1\n";
-        let dir = fake_tools("apsta", &[("list", ""), ("ssids", ""), ("device", "wlan0:wifi:disconnected:\n"), ("good", "Casa\n"), ("visible", visible)]);
+        let visible = "Home:80:WPA2:11\nOffice:60:WPA2:3\nUsbKVM:99::6\n:50:WPA2:1\n";
+        let dir = fake_tools("apsta", &[("list", ""), ("ssids", ""), ("device", "wlan0:wifi:disconnected:\n"), ("good", "Home\n"), ("visible", visible)]);
         let read = |name: &str| std::fs::read_to_string(dir.join(name)).unwrap_or_default();
         let wifi = Wifi::with_timing(dir.join("nmcli"), Some(SetupAp { ssid: "UsbKVM".into(), password: String::new() }), quick())
             .with_ip_conf(dir.join("conf"))
@@ -1031,13 +1031,13 @@ esac
 
         // The scan, without the Pi's own network and hidden ones.
         let scan = wifi.scan().await.unwrap();
-        assert_eq!(scan.iter().map(|n| (n.ssid.as_str(), n.signal, n.secured)).collect::<Vec<_>>(), [("Casa", 80, true), ("Oficina", 60, true)]);
+        assert_eq!(scan.iter().map(|n| (n.ssid.as_str(), n.signal, n.secured)).collect::<Vec<_>>(), [("Home", 80, true), ("Office", 60, true)]);
 
         // A wrong password: the access point moves to the network's channel, stays on, and
         // the page learns why.
-        wifi.add("Oficina", "12345678", true).await.unwrap();
-        assert_eq!(wifi.response(vec![]).joining.as_deref(), Some("Oficina"));
-        assert!(read("calls").contains("con-name Oficina ssid Oficina connection.autoconnect no "), "joined by the supervisor, not NetworkManager");
+        wifi.add("Office", "12345678", true).await.unwrap();
+        assert_eq!(wifi.response(vec![]).joining.as_deref(), Some("Office"));
+        assert!(read("calls").contains("con-name Office ssid Office connection.autoconnect no "), "joined by the supervisor, not NetworkManager");
         wait_until("the try failed", async || wifi.response(vec![]).join_error.is_some()).await;
         let response = wifi.response(vec![]);
         assert!(response.join_error.unwrap().contains("the password was not accepted"));
@@ -1048,17 +1048,17 @@ esac
 
         // The right one: joined, reported with the address, and the access point goes off
         // after a while (with its interface).
-        wifi.add("Casa", "12345678", true).await.unwrap();
-        wait_until("it joined Casa", async || wifi.response(vec![]).joined.is_some()).await;
+        wifi.add("Home", "12345678", true).await.unwrap();
+        wait_until("it joined Home", async || wifi.response(vec![]).joined.is_some()).await;
         let joined = wifi.response(vec![]).joined.unwrap();
-        assert_eq!((joined.ssid.as_str(), joined.address.as_deref()), ("Casa", Some("192.168.1.34")));
+        assert_eq!((joined.ssid.as_str(), joined.address.as_deref()), ("Home", Some("192.168.1.34")));
         assert!(ap_up(), "the access point lingers so the page shows the result");
-        assert!(wifi.add("Oficina", "12345678", true).await.is_err(), "nothing replaces the network it just joined");
+        assert!(wifi.add("Office", "12345678", true).await.is_err(), "nothing replaces the network it just joined");
         assert!(read("calls").contains(" connection.autoconnect yes\n"), "{}", read("calls"));
         wait_until("the access point is off", async || !wifi.response(vec![]).access_point && !dir.join("uap0").exists()).await;
         assert!(read("calls").contains("iw dev uap0 del\n"));
         wait_until("the setup status is cleared", async || wifi.response(vec![]).joined.is_none()).await;
-        assert_eq!(wifi.networks().await.unwrap()[0].ssid, "Casa");
+        assert_eq!(wifi.networks().await.unwrap()[0].ssid, "Home");
 
         supervisor.abort();
         std::fs::remove_dir_all(&dir).unwrap();
@@ -1070,11 +1070,11 @@ esac
         let dir = fake_tools(
             "keepsaved",
             &[
-                ("list", "Casa:u0:802-11-wireless:no\n"),
-                ("ssids", "u0 Casa\n"),
+                ("list", "Home:u0:802-11-wireless:no\n"),
+                ("ssids", "u0 Home\n"),
                 ("device", "wlan0:wifi:disconnected:\n"),
                 ("good", ""),
-                ("visible", "Casa:80:WPA2:6\n"),
+                ("visible", "Home:80:WPA2:6\n"),
             ],
         );
         let read = |name: &str| std::fs::read_to_string(dir.join(name)).unwrap_or_default();
@@ -1085,8 +1085,8 @@ esac
         let supervisor = tokio::spawn(wifi.clone().supervise());
         wait_until("the access point is on", async || wifi.response(vec![]).access_point && read("apdev").contains("connected:usbkvm-setup")).await;
 
-        // Another password for Casa that does not work: the one saved before stays.
-        wifi.add("Casa", "12345678", true).await.unwrap();
+        // Another password for Home that does not work: the one saved before stays.
+        wifi.add("Home", "12345678", true).await.unwrap();
         assert!(!read("calls").contains("connection delete uuid u0"), "not before the try");
         wait_until("the try failed", async || wifi.response(vec![]).join_error.is_some()).await;
         let saved = wifi.networks().await.unwrap();
@@ -1100,13 +1100,13 @@ esac
     #[tokio::test]
     async fn the_network_the_pi_is_on_is_never_replaced() {
         // The access point on (another setup client, or one whose result was shown) and the
-        // Pi on Casa: adding Casa again would take the Pi off it.
-        let dir = fake_tools("keep", &[("list", "Casa:u0:802-11-wireless:yes\n"), ("ssids", "u0 Casa\n"), ("device", "wlan0:wifi:connected:Casa\n")]);
+        // Pi on Home: adding Home again would take the Pi off it.
+        let dir = fake_tools("keep", &[("list", "Home:u0:802-11-wireless:yes\n"), ("ssids", "u0 Home\n"), ("device", "wlan0:wifi:connected:Home\n")]);
         let wifi =
             Wifi::with_timing(dir.join("nmcli"), Some(SetupAp { ssid: "UsbKVM".into(), password: String::new() }), quick()).with_ip_conf(dir.join("conf"));
         wifi.ap_on.store(true, Ordering::Relaxed);
-        let refused = wifi.add("Casa", "12345678", true).await.unwrap_err().to_string();
-        assert!(refused.contains("connected to 'Casa' already"), "{refused}");
+        let refused = wifi.add("Home", "12345678", true).await.unwrap_err().to_string();
+        assert!(refused.contains("connected to 'Home' already"), "{refused}");
         let calls = std::fs::read_to_string(dir.join("calls")).unwrap();
         assert!(!calls.contains("connection delete") && !calls.contains("connection add"), "{calls}");
         std::fs::remove_dir_all(&dir).unwrap();

@@ -66,8 +66,39 @@ fn run(args: &[String]) -> Res<()> {
     }
 }
 
+/// `KEY=VALUE` lines of the git-ignored `.env` at the repository root (see `.env.example`):
+/// this machine's settings for the tasks. A variable already set in the environment wins.
+fn load_env_file() -> Res<()> {
+    let path = repo().join(".env");
+    let text = match std::fs::read_to_string(&path) {
+        Ok(text) => text,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(format!("{}: {e}", path.display())),
+    };
+    for (n, line) in text.lines().enumerate() {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let (key, value) = line.split_once('=').ok_or_else(|| format!("{}:{}: expected KEY=VALUE", path.display(), n + 1))?;
+        let key = key.trim();
+        if key.is_empty() || key.contains(['\0', ' ']) || value.contains('\0') {
+            return Err(format!("{}:{}: invalid KEY=VALUE line", path.display(), n + 1));
+        }
+        if std::env::var_os(key).is_none() {
+            // SAFETY: called first in main, before any other thread starts.
+            unsafe { std::env::set_var(key, value.trim()) };
+        }
+    }
+    Ok(())
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
+    if let Err(e) = load_env_file() {
+        eprintln!("{e}");
+        std::process::exit(1);
+    }
     if let Err(e) = run(&args) {
         eprintln!("{e}");
         std::process::exit(1);

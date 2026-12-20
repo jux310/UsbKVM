@@ -544,32 +544,32 @@ async fn wifi_networks_are_added_and_removed_but_not_the_last_link() {
     let nmcli = dir.join("nmcli");
     std::fs::write(&nmcli, FAKE_NMCLI).unwrap();
     std::fs::set_permissions(&nmcli, std::fs::Permissions::from_mode(0o755)).unwrap();
-    std::fs::write(dir.join("list"), "Wired:u0:802-3-ethernet:no\nNosotros:u1:802-11-wireless:yes\nusbkvm-setup:u9:802-11-wireless:no\n").unwrap();
-    std::fs::write(dir.join("ssids"), "u1 Nosotros\\:5G\n").unwrap();
+    std::fs::write(dir.join("list"), "Wired:u0:802-3-ethernet:no\nUpstairs:u1:802-11-wireless:yes\nusbkvm-setup:u9:802-11-wireless:no\n").unwrap();
+    std::fs::write(dir.join("ssids"), "u1 Upstairs\\:5G\n").unwrap();
     let s = TestServer::start(&["-l", "127.0.0.1:0", "--nmcli", nmcli.to_str().unwrap()]).await;
 
     let (status, _, body) = s.get("/kvm/wifi").await;
-    assert_eq!((status, text(&body).as_str()), (StatusCode::OK, r#"{"networks":[{"id":"u1","ssid":"Nosotros:5G","connected":true}],"accessPoint":false}"#));
+    assert_eq!((status, text(&body).as_str()), (StatusCode::OK, r#"{"networks":[{"id":"u1","ssid":"Upstairs:5G","connected":true}],"accessPoint":false}"#));
 
-    let (status, _, _) = s.post_json("/kvm/wifi/add", r#"{"ssid":"Casa","password":"1234567"}"#).await;
+    let (status, _, _) = s.post_json("/kvm/wifi/add", r#"{"ssid":"Home","password":"1234567"}"#).await;
     assert_eq!(status, StatusCode::BAD_REQUEST);
-    let (status, _, body) = s.post_json("/kvm/wifi/add", r#"{"ssid":"Casa","password":"12345678"}"#).await;
+    let (status, _, body) = s.post_json("/kvm/wifi/add", r#"{"ssid":"Home","password":"12345678"}"#).await;
     assert_eq!(
         (status, text(&body).as_str()),
-        (StatusCode::OK, r#"{"networks":[{"id":"u1","ssid":"Nosotros:5G","connected":true},{"id":"u3","ssid":"Casa","connected":false}],"accessPoint":false}"#)
+        (StatusCode::OK, r#"{"networks":[{"id":"u1","ssid":"Upstairs:5G","connected":true},{"id":"u3","ssid":"Home","connected":false}],"accessPoint":false}"#)
     );
     let calls = std::fs::read_to_string(dir.join("calls")).unwrap();
     assert!(
-        calls.contains("connection add type wifi con-name Casa ssid Casa connection.autoconnect yes wifi-sec.key-mgmt wpa-psk wifi-sec.psk 12345678\n"),
+        calls.contains("connection add type wifi con-name Home ssid Home connection.autoconnect yes wifi-sec.key-mgmt wpa-psk wifi-sec.psk 12345678\n"),
         "{calls}"
     );
-    let (status, _, body) = s.post_json("/kvm/wifi/add", r#"{"ssid":"Casa","password":"otraclave"}"#).await;
-    assert_eq!((status, text(&body).as_str()), (StatusCode::CONFLICT, "'Casa' is saved already; remove it first to change its password"));
+    let (status, _, body) = s.post_json("/kvm/wifi/add", r#"{"ssid":"Home","password":"otherpass"}"#).await;
+    assert_eq!((status, text(&body).as_str()), (StatusCode::CONFLICT, "'Home' is saved already; remove it first to change its password"));
 
     let (status, _, _) = s.post_json("/kvm/wifi/remove", r#"{"id":"nope"}"#).await;
     assert_eq!(status, StatusCode::CONFLICT);
     let (status, _, body) = s.post_json("/kvm/wifi/remove", r#"{"id":"u3"}"#).await;
-    assert_eq!((status, text(&body).as_str()), (StatusCode::OK, r#"{"networks":[{"id":"u1","ssid":"Nosotros:5G","connected":true}],"accessPoint":false}"#));
+    assert_eq!((status, text(&body).as_str()), (StatusCode::OK, r#"{"networks":[{"id":"u1","ssid":"Upstairs:5G","connected":true}],"accessPoint":false}"#));
     // The only saved network, connected, with no setup network: nothing would reach the Pi.
     let (status, _, _) = s.post_json("/kvm/wifi/remove", r#"{"id":"u1"}"#).await;
     assert_eq!(status, StatusCode::CONFLICT);

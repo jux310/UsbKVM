@@ -7,11 +7,15 @@ StartLimitIntervalSec=0
 
 [Service]
 Type=simple
-# Plain HTTP only: a self-signed certificate makes every browser warn, and no certificate
-# can be trusted on a fresh install without a domain. H.264 still plays: it comes over
-# WebRTC, which plain HTTP pages may use.
-ExecStart=/usr/bin/usbkvm --attach -l [::]:80 --keyboard-layout kbdusx --password-file /var/lib/usbkvm/password --nmcli /usr/bin/nmcli --setup-ap UsbKVM --web-dir /usr/share/usbkvm/www
-# /var/lib/usbkvm keeps the web UI's password (none until one is set from the web UI).
+# HTTPS with a self-signed certificate made on the first start (no certificate can be trusted
+# on a fresh install without a domain, so each browser warns once). Plain HTTP redirects to
+# it, except on the setup network, which phones only open as a captive portal over HTTP.
+# $USBKVM_ARGS: this machine's extra options, from the drop-in usbkvm.service.d/local.conf
+# (`cargo xtask deploy` and `prepare-sd` write it from USBKVM_ARGS), such as the host's
+# keyboard layout (--keyboard-layout kbdusx).
+ExecStart=/usr/bin/usbkvm --attach -l [::]:80 -l [::]:443,tls --https-redirect --cert /var/lib/usbkvm/cert.pem --auto-create-cert --password-file /var/lib/usbkvm/password --nmcli /usr/bin/nmcli --setup-ap UsbKVM --web-dir /usr/share/usbkvm/www $USBKVM_ARGS
+# /var/lib/usbkvm keeps the TLS certificate and the web UI's password (none until one is set
+# from the web UI).
 StateDirectory=usbkvm
 # The web UI comes from /usr/share/usbkvm/www (cargo xtask deploy): a binary deploy leaves its
 # web UI as www.next, switched in here so the UI always matches the daemon that starts;
@@ -19,8 +23,9 @@ StateDirectory=usbkvm
 # embedded copy is served.
 ExecStartPre=-/bin/sh -c 'd=/usr/share/usbkvm; [ -L $$d/www.next ] && mv -T $$d/www.next $$d/www || true'
 # How this start runs the daemon: the files of the unit and its drop-ins (`usbkvm --reload`
-# restarts in place only when the next start would run it the same way) and the unit alone
-# (what `cargo xtask deploy` saves for --rollback with the running build), for this start's
+# restarts in place only when the next start would run it the same way), the unit alone and
+# the local.conf drop-in (what `cargo xtask deploy` saves for --rollback with the running
+# build), for this start's
 # InvocationID, and only when the files on disk are what systemd has loaded.
 ExecStartPre=-/usr/bin/usbkvm --record-start
 # On boot the host sometimes ignores the first attach (UDC stays "not attached")

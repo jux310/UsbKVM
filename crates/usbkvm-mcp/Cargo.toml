@@ -4,6 +4,8 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 publish.workspace = true
+license.workspace = true
+repository.workspace = true
 description = "MCP server (stdio) that lets an AI agent see and control a computer through a UsbKVM device"
 
 [[bin]]

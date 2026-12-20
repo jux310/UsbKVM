@@ -4,6 +4,8 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 publish.workspace = true
+license.workspace = true
+repository.workspace = true
 description = "USB gadget plumbing for UsbKVM: ConfigFS, UDC, FunctionFS ep0, bulk OUT reads with Linux AIO, HID"
 
 [dependencies]

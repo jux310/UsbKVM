@@ -14,7 +14,7 @@ const PROTOCOL_VERSIONS: &[&str] = &["2025-06-18", "2025-03-26", "2024-11-05"];
 const USAGE: &str = "usage: usbkvm-mcp [--url URL] [--insecure] [--max-width 16-1920] [--read-only]
 
 MCP server (stdio) for a UsbKVM device.
-  --url URL         UsbKVM base URL (env USBKVM_URL, default http://usbkvm.local)
+  --url URL         UsbKVM base URL (env USBKVM_URL, default https://usbkvm.local)
   --insecure        accept a self-signed TLS certificate (env USBKVM_INSECURE=1)
   --max-width N     default screenshot width, 16-1920 (env USBKVM_MAX_WIDTH, default 1280)
   --read-only       only the screenshot, zoom, wait and info tools (env USBKVM_READ_ONLY=1)
@@ -34,7 +34,7 @@ fn max_width(value: &str) -> Result<u32, String> {
 
 fn parse_args() -> Result<(api::Settings, bool), String> {
     let mut settings = api::Settings {
-        url: std::env::var("USBKVM_URL").unwrap_or_else(|_| "http://usbkvm.local".into()),
+        url: std::env::var("USBKVM_URL").unwrap_or_else(|_| "https://usbkvm.local".into()),
         insecure: env_flag("USBKVM_INSECURE"),
         password: std::env::var("USBKVM_PASSWORD").ok().filter(|p| !p.is_empty()),
         max_width: match std::env::var("USBKVM_MAX_WIDTH") {

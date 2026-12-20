@@ -4,6 +4,8 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 publish.workspace = true
+license.workspace = true
+repository.workspace = true
 description = "UsbKVM frame publisher, frame store, JPEG (static libturbojpeg) and V4L2 M2M encoders, rect and H.264 stream hubs"
 links = "turbojpeg"
 

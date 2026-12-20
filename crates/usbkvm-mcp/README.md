@@ -42,7 +42,7 @@ This puts the `usbkvm-mcp` command in `~/.cargo/bin`.
 
 |Environment variable|Flag|Default|Meaning|
 |-|-|-|-|
-|`USBKVM_URL`|`--url`|`http://usbkvm.local`|Base URL of the UsbKVM device|
+|`USBKVM_URL`|`--url`|`https://usbkvm.local`|Base URL of the UsbKVM device|
 |`USBKVM_INSECURE`|`--insecure`|off|Set to `1` to skip TLS certificate checks, for a device served over HTTPS with its self-signed certificate|
 |`USBKVM_PASSWORD`| |none|The password set in the web UI's Settings, if any (environment only, so it does not show in the process list)|
 |`USBKVM_MAX_WIDTH`|`--max-width`|`1280`|Default screenshot width in pixels (16-1920)|
@@ -52,7 +52,7 @@ This puts the `usbkvm-mcp` command in `~/.cargo/bin`.
 
 ```shell
 claude mcp add usbkvm \
-  -e USBKVM_URL=http://usbkvm.local \
+  -e USBKVM_URL=https://usbkvm.local -e USBKVM_INSECURE=1 \
   -- usbkvm-mcp
 ```
 
@@ -66,7 +66,7 @@ For other MCP clients, use the same command and environment in their server conf
     "usbkvm": {
       "command": "usbkvm-mcp",
       "env": {
-        "USBKVM_URL": "http://usbkvm.local",
+        "USBKVM_URL": "https://usbkvm.local",
         "USBKVM_INSECURE": "1"
       }
     }
@@ -75,6 +75,8 @@ For other MCP clients, use the same command and environment in their server conf
 ```
 
 ## Notes
+
+- Use an `https://` URL. A device with the default unit redirects `http://` to HTTPS, and the password is not sent again after that redirect, so a configuration from before HTTPS needs its URL updated (and `USBKVM_INSECURE=1` for the self-signed certificate).
 
 - Without a password (set from the web UI's Settings) anyone who can reach the device can control the attached computer; with one, the MCP server needs it in `USBKVM_PASSWORD`.
 - Text is typed with the host's keyboard layout, set on the device with `--keyboard-layout` (`info` shows it). Characters the layout cannot type (emoji, for example) are rejected. If Caps Lock is on, letters are sent with the opposite Shift state so the text still comes out as written.

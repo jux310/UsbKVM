@@ -1,2 +1,5 @@
 .vscode/
 target/
+# Local settings of this machine (see .env.example)
+.env
+CLAUDE.local.md

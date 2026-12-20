@@ -4,6 +4,8 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 publish.workspace = true
+license.workspace = true
+repository.workspace = true
 description = "Repository tasks (cargo xtask): build and check the web UI, deploy to the Pi, prepare an SD card, keyboard layouts"
 
 [dependencies]

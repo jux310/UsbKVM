@@ -7,8 +7,11 @@
 //! - PI_USER, PI_PASSWORD: login user (sudo without password)
 //! - SSH_PUBKEY_FILE: public key allowed to SSH in
 //! - PI_HOSTNAME: defaults to usbkvm
-//! - WIFI_COUNTRY: regulatory domain, defaults to AR
-//! - PI_TIMEZONE: defaults to America/Argentina/Buenos_Aires
+//! - WIFI_COUNTRY: regulatory domain, a two-letter country code such as US or DE
+//! - PI_TIMEZONE: defaults to Etc/UTC
+//! - USBKVM_ARGS: extra daemon options, such as `--keyboard-layout kbdusx` (see [`local_dropin`])
+//!
+//! They can also go in the git-ignored `.env` at the repository root (see `.env.example`).
 
 use std::io::Write;
 use std::path::Path;
@@ -64,6 +67,24 @@ pub fn boot_config(config: &str) -> String {
     out
 }
 
+/// The drop-in that gives the daemon this machine's extra options (`$USBKVM_ARGS` in
+/// usbkvm.service), written by `prepare-sd` and `deploy`.
+pub const LOCAL_DROPIN: &str = "/etc/systemd/system/usbkvm.service.d/local.conf";
+
+/// The content of [`LOCAL_DROPIN`] from `USBKVM_ARGS` (options separated by spaces, which
+/// systemd splits), or `None` when it is not set.
+pub fn local_dropin() -> Res<Option<String>> {
+    let args = std::env::var("USBKVM_ARGS").unwrap_or_default();
+    let args = args.trim();
+    if args.is_empty() {
+        return Ok(None);
+    }
+    if args.chars().any(|c| c.is_control() || matches!(c, '"' | '\'' | '\\' | '%' | '$')) {
+        return Err("USBKVM_ARGS: options separated by spaces, without quotes, backslashes, % or $".into());
+    }
+    Ok(Some(format!("[Service]\nEnvironment=\"USBKVM_ARGS={args}\"\n")))
+}
+
 fn write(path: &Path, content: &str) -> Res<()> {
     std::fs::write(path, content).map_err(|e| format!("{}: {e}", path.display()))
 }
@@ -75,8 +96,12 @@ pub fn run(args: &[String]) -> Res<()> {
     let (boot, binary) = (Path::new(boot), Path::new(binary));
     let (user, password, pubkey_file) = (env("PI_USER")?, env("PI_PASSWORD")?, env("SSH_PUBKEY_FILE")?);
     let hostname = env_or("PI_HOSTNAME", "usbkvm");
-    let country = env_or("WIFI_COUNTRY", "AR");
-    let timezone = env_or("PI_TIMEZONE", "America/Argentina/Buenos_Aires");
+    let country = env("WIFI_COUNTRY")?;
+    let timezone = env_or("PI_TIMEZONE", "Etc/UTC");
+    let dropin = match local_dropin()? {
+        Some(conf) => format!("  - path: {LOCAL_DROPIN}\n    content: |\n{}", conf.lines().map(|l| format!("      {l}\n")).collect::<String>()),
+        None => String::new(),
+    };
 
     if !boot.join("config.txt").is_file() || !boot.join("meta-data").is_file() {
         return Err(format!("{} does not look like a Raspberry Pi OS boot partition with cloud-init", boot.display()));
@@ -123,7 +148,7 @@ write_files:
   - path: /etc/modules-load.d/usb-gadget.conf
     content: |
       libcomposite
-
+{dropin}
 runcmd:
   - [install, -m, "0755", /boot/firmware/usbkvm, /usr/bin/usbkvm]
   - [install, -m, "0644", /boot/firmware/usbkvm.service, /boot/firmware/usbkvm-recover.service, /boot/firmware/usbkvm-recover.timer, /boot/firmware/usbkvm-cpufreq.service, /etc/systemd/system/]
@@ -133,7 +158,7 @@ runcmd:
   - [systemctl, daemon-reexec]
   # Sets the regulatory domain and lifts the rfkill block Raspberry Pi OS keeps on the Wi-Fi
   # until a country is set, so the setup access point can start.
-  - [raspi-config, nonint, do_wifi_country, {country}]
+  - [raspi-config, nonint, do_wifi_country, {}]
   - [systemctl, enable, --now, ssh, usbkvm, usbkvm-recover.timer, usbkvm-cpufreq]
   # Nothing uses Bluetooth (config.txt turns it off with disable-bt).
   - [systemctl, disable, --now, bluetooth]
@@ -143,7 +168,8 @@ runcmd:
   - [rm, -f, /boot/firmware/network-config, /boot/firmware/user-data, /boot/firmware/meta-data]
 "#,
             yq(&hash),
-            yq(&pubkey)
+            yq(&pubkey),
+            yq(&country)
         ),
     )?;
 

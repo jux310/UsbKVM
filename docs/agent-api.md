@@ -9,10 +9,10 @@ UsbKVM has an HTTP API made for AI agents under `/api/agent/v1`. It gives scaled
 |`GET wait?since=<seq>&region=x,y,w,h&settle_ms=300&timeout_ms=5000`|Returns `{"seq", "changed", "timed_out", "changed_rects"}` once the screen changed after `since` (default: now), optionally only inside `region`, and then stayed unchanged for `settle_ms`|
 |`POST actions`|Runs a batch of actions in order and optionally returns a screenshot taken after the screen settled|
 
-Example batch. Coordinates are pixels of a screenshot taken with the given `scale` (and `origin`, the screen position of its top-left corner, for region screenshots):
+Example batch (`-k` accepts the device's self-signed certificate; with a password set, add `-u x:PASSWORD`). Coordinates are pixels of a screenshot taken with the given `scale` (and `origin`, the screen position of its top-left corner, for region screenshots):
 
 ```shell
-curl http://usbkvm.local/api/agent/v1/actions -H 'Content-Type: application/json' -d '{
+curl -k https://usbkvm.local/api/agent/v1/actions -H 'Content-Type: application/json' -d '{
   "scale": 0.666667,
   "actions": [
     {"type": "click", "x": 640, "y": 360},

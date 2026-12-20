@@ -42,8 +42,15 @@ impl Started {
 }
 
 /// The unit file alone as the running daemon started with it (`cargo xtask deploy` saves it
-/// for --rollback; the drop-ins stay where they are).
+/// for --rollback, with [`STARTED_LOCAL`]; other drop-ins stay where they are).
 pub const STARTED_FRAGMENT: &str = "/run/usbkvm.service";
+
+/// The drop-in of the machine's own options (`usbkvm.service.d/local.conf`) as the running
+/// daemon started with it, absent when it had none (`cargo xtask deploy` saves it with
+/// [`STARTED_FRAGMENT`]). It belongs to the invocation in [`STARTED_LOCAL_INVOCATION`]: a
+/// build from before it leaves an old copy behind.
+pub const STARTED_LOCAL: &str = "/run/usbkvm.local.conf";
+pub const STARTED_LOCAL_INVOCATION: &str = "/run/usbkvm.local.invocation";
 
 /// The systemd invocation those copies belong to (written last): copies left by another
 /// start (one whose unit did not record them) do not count.
@@ -193,6 +200,14 @@ pub fn record_start() -> Result<String, String> {
     std::fs::write(STARTED_UNIT, json).map_err(|e| format!("{STARTED_UNIT}: {e}"))?;
     let fragment = started.files.first().map(|(_, c)| c.as_str()).unwrap_or_default();
     std::fs::write(STARTED_FRAGMENT, fragment).map_err(|e| format!("{STARTED_FRAGMENT}: {e}"))?;
+    match started.files.iter().find(|(path, _)| path.ends_with("/usbkvm.service.d/local.conf")) {
+        Some((_, local)) => std::fs::write(STARTED_LOCAL, local).map_err(|e| format!("{STARTED_LOCAL}: {e}"))?,
+        None => match std::fs::remove_file(STARTED_LOCAL) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(format!("{STARTED_LOCAL}: {e}")),
+            _ => {}
+        },
+    }
+    std::fs::write(STARTED_LOCAL_INVOCATION, format!("{invocation}\n")).map_err(|e| format!("{STARTED_LOCAL_INVOCATION}: {e}"))?;
     std::fs::write(STARTED_INVOCATION, format!("{invocation}\n")).map_err(|e| format!("{STARTED_INVOCATION}: {e}"))?;
     Ok(format!("recorded the unit of start {invocation}"))
 }

@@ -4,6 +4,8 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 publish.workspace = true
+license.workspace = true
+repository.workspace = true
 description = "The UsbKVM web UI, compiled to WebAssembly (cargo xtask web) and embedded by the daemon."
 
 [lib]

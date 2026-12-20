@@ -6,6 +6,8 @@ members = ["crates/*", "xtask"]
 version = "0.1.0"
 edition = "2024"
 rust-version = "1.89"
+license = "GPL-3.0-or-later"
+repository = "https://github.com/jux310/UsbKVM"
 publish = false
 
 # The crates of this repository, for `name.workspace = true` in the others.

@@ -22,6 +22,10 @@
 //! web UI the previous build ran with.
 //!
 //! The checks use the agent API; with a password set (web UI Settings) set USBKVM_PASSWORD.
+//! HOST defaults to `$PI_HOSTNAME.local` (`usbkvm.local`); the ssh user is USBKVM_SSH_USER, else
+//! PI_USER, else ssh's own choice. USBKVM_ARGS gives the daemon extra options through a drop-in
+//! (`sd::local_dropin`; without it the drop-in is removed). All of them can go in the
+//! git-ignored `.env` (see `.env.example`).
 //!
 //! The new build must pass `usbkvm --self-test` on the Pi first (a build that uses an
 //! instruction the Pi lacks dies there, not in the service). Then the daemon restarts in place
@@ -51,12 +55,14 @@ const STAGE: &str = ".usbkvm-deploy";
 const UNITS: [&str; 5] = ["usbkvm.service", "usbkvm-recover.service", "usbkvm-recover.timer", "usbkvm-cpufreq.service", "usbkvm-watchdog.conf"];
 
 /// The Pi side's `api URL [curl options]`: calls the daemon on localhost with the password
-/// in curl's config on stdin, also off the command line.
+/// in curl's config on stdin, also off the command line. It follows the daemon's redirect to
+/// HTTPS (`--https-redirect`, with the password: same host) and accepts its self-signed
+/// certificate.
 const API_FUNCTION: &str = r#"api() {
 	u=$1
 	shift
 	{ [ -z "$password" ] || printf 'user = "x:%s"\n' "$(printf '%s' "$password" | sed 's/[\\"]/\\&/g')"; } |
-		curl -K - -s --max-time 5 "$@" "http://localhost$u"
+		curl -K - -s -k --location-trusted --max-time 5 "$@" "http://localhost$u"
 }
 "#;
 
@@ -130,22 +136,29 @@ else
 		exit 1
 	}
 	cp "$saved.service" "$stage"/usbkvm.service
+	# With the drop-in of this machine's options it ran with (none: no drop-in).
+	[ ! -f "$saved.local.conf" ] || cp "$saved.local.conf" "$stage"/local.conf
 	release=$(cat "$saved.www" 2>/dev/null | sed 's|^web/||' || true)
 fi
 pid=$(systemctl show -P MainPID usbkvm 2>/dev/null || echo 0)
 # Keep the build this deploy replaces for --rollback: the one running, with the unit it was
-# started with (ExecStartPre copies it to /run/usbkvm.service; drop-ins stay where they are)
+# started with (ExecStartPre copies it to /run/usbkvm.service, and the drop-in of this
+# machine's options to /run/usbkvm.local.conf; other drop-ins stay where they are)
 # and the web UI it serves (www; www.next belongs to a build installed but not started yet).
 # Without a running daemon, the installed build and unit. Not when the same build is
 # deployed again, which would lose the real previous one. The unit goes with the build: a
 # newer unit can pass options an older build rejects.
 current=/usr/bin/usbkvm
 current_unit=$(systemctl show -P FragmentPath usbkvm 2>/dev/null || true)
+current_local=/etc/systemd/system/usbkvm.service.d/local.conf
 if [ "${pid:-0}" -gt 0 ]; then
 	current=/proc/$pid/exe
 	invocation=$(systemctl show -P InvocationID usbkvm 2>/dev/null || true)
 	if [ -n "$invocation" ] && [ "$(sudo cat /run/usbkvm.invocation 2>/dev/null)" = "$invocation" ]; then
 		current_unit=/run/usbkvm.service
+		# A build from before that copy runs a unit without $USBKVM_ARGS: no drop-in.
+		current_local=/nonexistent
+		[ "$(sudo cat /run/usbkvm.local.invocation 2>/dev/null)" != "$invocation" ] || current_local=/run/usbkvm.local.conf
 	else
 		# No copy of this start (a unit from before them, or a start with unit edits not
 		# loaded): the unit it runs with is not known, so the saved pair stays.
@@ -160,6 +173,8 @@ if [ "$rollback" = 0 ] && [ -n "$current_unit" ] && sudo test -x "$current" && !
 	if [ -f "$current_unit" ]; then
 		sudo cp "$current_unit" "$saved.service"
 	fi
+	sudo rm -f "$saved.local.conf"
+	[ ! -f "$current_local" ] || sudo cp "$current_local" "$saved.local.conf"
 	sudo rm -f "$saved.www"
 	cur=$(readlink "$web_root/www" 2>/dev/null || true)
 	[ -z "$cur" ] || echo "$cur" | sudo tee "$saved.www" > /dev/null
@@ -181,6 +196,13 @@ sudo install -m755 "$stage"/usbkvm /usr/bin/usbkvm.new
 sudo mv /usr/bin/usbkvm.new /usr/bin/usbkvm
 sudo install -m644 "$stage"/usbkvm.service "$stage"/usbkvm-recover.service "$stage"/usbkvm-recover.timer "$stage"/usbkvm-cpufreq.service /etc/systemd/system/
 sudo install -D -m644 "$stage"/usbkvm-watchdog.conf /etc/systemd/system.conf.d/usbkvm-watchdog.conf
+# This machine's extra daemon options (USBKVM_ARGS; on a rollback, the ones saved with that
+# build), or none.
+if [ -f "$stage"/local.conf ]; then
+	sudo install -D -m644 "$stage"/local.conf /etc/systemd/system/usbkvm.service.d/local.conf
+else
+	sudo rm -f /etc/systemd/system/usbkvm.service.d/local.conf
+fi
 # An old hand-made drop-in replaced the unit's whole ExecStart (to add --statistics),
 # hiding every option added to the unit since.
 sudo rm -f /etc/systemd/system/usbkvm.service.d/statistics.conf
@@ -376,10 +398,15 @@ pub fn run(args: &[String]) -> Res<()> {
             name => host = Some(name.to_owned()),
         }
     }
-    let host = host.unwrap_or_else(|| "usbkvm.local".into());
-    let user = std::env::var("USBKVM_SSH_USER").unwrap_or_else(|_| "juan".into());
+    let var = |name: &str| std::env::var(name).ok().filter(|v| !v.is_empty());
+    let host = host.unwrap_or_else(|| format!("{}.local", var("PI_HOSTNAME").as_deref().unwrap_or("usbkvm")));
+    // Without a user, ssh picks one (~/.ssh/config, else the local user name).
+    let destination = match var("USBKVM_SSH_USER").or_else(|| var("PI_USER")) {
+        Some(user) => format!("{user}@{host}"),
+        None => host,
+    };
     let root = repo();
-    let target = Target { destination: format!("{user}@{host}"), password: std::env::var("USBKVM_PASSWORD").unwrap_or_default() };
+    let target = Target { destination, password: std::env::var("USBKVM_PASSWORD").unwrap_or_default() };
 
     if web_only {
         let running =
@@ -424,7 +451,14 @@ pub fn run(args: &[String]) -> Res<()> {
     };
 
     boot_config(&target)?;
-    let units: Vec<PathBuf> = UNITS.iter().map(|u| root.join("systemd").join(u)).collect();
+    let mut units: Vec<PathBuf> = UNITS.iter().map(|u| root.join("systemd").join(u)).collect();
+    // A rollback restores the drop-in saved with that build instead (REMOTE_INSTALL).
+    if let Some(conf) = if rollback { None } else { crate::sd::local_dropin()? } {
+        let path = root.join("target/local.conf");
+        std::fs::create_dir_all(root.join("target")).map_err(|e| format!("target: {e}"))?;
+        std::fs::write(&path, conf).map_err(|e| format!("{}: {e}", path.display()))?;
+        units.push(path);
+    }
     if !target.succeeds(&format!("rm -rf {STAGE} && mkdir -m 700 {STAGE}"))? {
         return Err(format!("could not create ~/{STAGE} on the Pi"));
     }

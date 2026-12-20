@@ -492,13 +492,13 @@ mod tests {
         assert!(auth.available() && !auth.enabled());
         assert!(auth.check(None, None, None).await);
 
-        auth.set(Some("clave secreta".into())).await.unwrap();
+        auth.set(Some("secret word".into())).await.unwrap();
         assert!(auth.enabled());
         assert!(!auth.check(None, None, None).await);
         assert!(!auth.check(Some(&basic("x:otra")), None, None).await);
-        assert!(auth.check(Some(&basic("x:clave secreta")), None, None).await);
-        assert!(auth.check(Some(&basic(":clave secreta")), None, None).await, "any user name");
-        assert!(auth.check(Some(&basic("x:clave secreta")), None, None).await, "cached");
+        assert!(auth.check(Some(&basic("x:secret word")), None, None).await);
+        assert!(auth.check(Some(&basic(":secret word")), None, None).await, "any user name");
+        assert!(auth.check(Some(&basic("x:secret word")), None, None).await, "cached");
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
@@ -507,8 +507,8 @@ mod tests {
 
         // A new start reads it back.
         let again = Auth::load(Some(file.clone()));
-        assert!(again.check(Some(&basic("y:clave secreta")), None, None).await);
-        assert!(!again.check(Some(&basic("y:clave")), None, None).await);
+        assert!(again.check(Some(&basic("y:secret word")), None, None).await);
+        assert!(!again.check(Some(&basic("y:secret")), None, None).await);
 
         auth.set(None).await.unwrap();
         assert!(!auth.enabled() && !file.exists());
@@ -542,7 +542,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("usbkvm-auth-{}", uuid::Uuid::new_v4().simple()));
         std::fs::create_dir_all(&dir).unwrap();
         let auth = Auth::load(Some(dir.join("password")));
-        auth.set(Some("correcta".into())).await.unwrap();
+        auth.set(Some("right".into())).await.unwrap();
         let attacker: Option<IpAddr> = Some("192.168.1.66".parse().unwrap());
         let user: Option<IpAddr> = Some("192.168.1.10".parse().unwrap());
         assert!(!auth.check(Some(&basic("x:uno")), None, attacker).await);
@@ -557,7 +557,7 @@ mod tests {
         // Another address is not slowed: no backoff to wait out (the hash itself takes what
         // the machine needs).
         assert!(user.and_then(|ip| auth.backoff(ip)).is_none());
-        assert!(auth.check(Some(&basic("x:correcta")), None, user).await);
+        assert!(auth.check(Some(&basic("x:right")), None, user).await);
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
@@ -566,7 +566,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("usbkvm-auth-{}", uuid::Uuid::new_v4().simple()));
         std::fs::create_dir_all(&dir).unwrap();
         let auth = std::sync::Arc::new(Auth::load(Some(dir.join("password"))));
-        auth.set(Some("correcta".into())).await.unwrap();
+        auth.set(Some("right".into())).await.unwrap();
         let attacker: Option<IpAddr> = Some("2001:db8::1".parse().unwrap());
         assert!(!auth.check(Some(&basic("x:uno")), None, attacker).await);
         // Two more guesses at once from it: one waits 0.5 s, fails, and the other then
@@ -621,7 +621,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("usbkvm-auth-{}", uuid::Uuid::new_v4().simple()));
         std::fs::create_dir_all(&dir).unwrap();
         let auth = std::sync::Arc::new(Auth::load(Some(dir.join("password"))));
-        auth.set(Some("correcta".into())).await.unwrap();
+        auth.set(Some("right".into())).await.unwrap();
         let attacker: IpAddr = "192.168.1.66".parse().unwrap();
         // Dropped while its hash runs: the hash keeps the lock, and its failure is recorded.
         let a = auth.clone();
@@ -638,7 +638,7 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let auth = std::sync::Arc::new(Auth::load(Some(dir.join("password"))));
         auth.set(Some("vieja".into())).await.unwrap();
-        let (_, new) = hash("nueva").unwrap();
+        let (_, new) = hash("changed").unwrap();
         let a = auth.clone();
         let login = tokio::spawn(async move { a.login("vieja", None).await });
         // While the old password's hash runs (the lock is the check's), the new one takes
@@ -675,22 +675,22 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let file = dir.join("password");
         let auth = Auth::load(Some(file.clone()));
-        auth.set(Some("correcta".into())).await.unwrap();
+        auth.set(Some("right".into())).await.unwrap();
         assert!(auth.login("otra", None).await.is_err());
-        let token = auth.login("correcta", None).await.unwrap().unwrap();
+        let token = auth.login("right", None).await.unwrap().unwrap();
         assert!(auth.check(None, Some(&token), None).await);
         assert!(!auth.check(None, Some("not-a-session"), None).await);
         auth.end_session(&token);
         assert!(!auth.check(None, Some(&token), None).await);
         // A new password ends every session.
-        let token = auth.login("correcta", None).await.unwrap().unwrap();
-        auth.set(Some("nueva".into())).await.unwrap();
+        let token = auth.login("right", None).await.unwrap().unwrap();
+        auth.set(Some("changed".into())).await.unwrap();
         assert!(!auth.check(None, Some(&token), None).await);
         // So does a file changed by hand.
-        let token = auth.login("nueva", None).await.unwrap().unwrap();
+        let token = auth.login("changed", None).await.unwrap().unwrap();
         std::fs::remove_file(&file).unwrap();
         assert!(auth.check(None, None, None).await, "no password");
-        auth.set(Some("nueva".into())).await.unwrap();
+        auth.set(Some("changed".into())).await.unwrap();
         assert!(!auth.check(None, Some(&token), None).await);
         std::fs::remove_dir_all(&dir).unwrap();
     }
@@ -702,19 +702,19 @@ mod tests {
         let auth = Auth::load(Some(dir.join("password")));
         let open = auth.grant(None, None, None).await.unwrap();
         assert!(auth.still_allows(&open));
-        auth.set(Some("correcta".into())).await.unwrap();
+        auth.set(Some("right".into())).await.unwrap();
         assert!(!auth.still_allows(&open), "a password was set");
 
-        let token = auth.login("correcta", None).await.unwrap().unwrap();
+        let token = auth.login("right", None).await.unwrap().unwrap();
         let session = auth.grant(None, Some(&token), None).await.unwrap();
-        let by_header = auth.grant(Some(&basic("x:correcta")), None, None).await.unwrap();
+        let by_header = auth.grant(Some(&basic("x:right")), None, None).await.unwrap();
         assert!(auth.still_allows(&session) && auth.still_allows(&by_header));
         auth.end_session(&token);
         assert!(!auth.still_allows(&session), "the lock button");
         assert!(auth.still_allows(&by_header));
-        auth.set(Some("correcta".into())).await.unwrap();
+        auth.set(Some("right".into())).await.unwrap();
         assert!(!auth.still_allows(&by_header), "the password was set again");
-        let by_header = auth.grant(Some(&basic("x:correcta")), None, None).await.unwrap();
+        let by_header = auth.grant(Some(&basic("x:right")), None, None).await.unwrap();
         auth.set(None).await.unwrap();
         assert!(!auth.still_allows(&by_header), "the password was removed");
         std::fs::remove_dir_all(&dir).unwrap();
