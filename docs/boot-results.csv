@@ -1,0 +1,2 @@
+date,mode,pre_kernel_s,ping_s,https_s,ssh_s,ipv4_s,wifi_ready_s,usbkvm_started_s,gadget_bound_s,host_enumerated_s,first_frame_s,udc_state
+2026-11-25 23:07:15,reboot,9.5,41.3,41.4,43.1,30.189874,30.413631,13.707640,15.290814,15.467774,,configured

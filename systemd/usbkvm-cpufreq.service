@@ -1,0 +1,14 @@
+[Unit]
+Description=UsbKVM: CPU back to its lowest clock as soon as a burst ends
+
+# Raspberry Pi OS's ondemand governor holds the top clock for sampling_down_factor x
+# sampling_rate after any burst (50 x 100 ms): an idle Pi spent ~40% of the day at 1 GHz,
+# mostly in those 5 s tails. With 1 it drops at the next 100 ms sample; under load it
+# still goes up at once (up_threshold 50). The governor's directory appears when the
+# cpufreq driver loads, so wait for it.
+[Service]
+Type=oneshot
+ExecStart=/bin/sh -c 'f=/sys/devices/system/cpu/cpufreq/ondemand/sampling_down_factor; for i in $$(seq 30); do [ -w $$f ] && break; sleep 1; done; echo 1 > $$f'
+
+[Install]
+WantedBy=multi-user.target

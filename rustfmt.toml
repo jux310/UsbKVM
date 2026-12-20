@@ -1,0 +1,4 @@
+# cargo fmt --all
+style_edition = "2024"
+max_width = 160
+use_small_heuristics = "Max"

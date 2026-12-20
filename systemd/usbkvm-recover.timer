@@ -1,0 +1,10 @@
+[Unit]
+Description=Check every 10 s that the UsbKVM USB controller can still enumerate and the Wi-Fi is up
+
+[Timer]
+OnBootSec=60
+OnUnitActiveSec=10
+AccuracySec=1
+
+[Install]
+WantedBy=timers.target

@@ -1,0 +1,58 @@
+[package]
+name = "usbkvm"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+description = "The UsbKVM daemon: DisplayLink over USB in, KVM over IP (web UI and agent API) out"
+
+[lib]
+path = "src/lib.rs"
+
+[[bin]]
+name = "usbkvm"
+path = "src/main.rs"
+
+[dependencies]
+aes = "0.9"
+anyhow = "1"
+axum = { version = "0.8", default-features = false, features = ["http1", "http2", "tokio"] }
+base64 = "0.22"
+bytes = "1"
+clap = { version = "4", features = ["derive"] }
+dimpl = { version = "0.9", default-features = false, features = ["rust-crypto"] }
+displaylink.workspace = true
+flate2 = "1"
+futures-util = { version = "0.3", default-features = false, features = ["std"] }
+gethostname = "1"
+http = "1"
+http-body-util = "0.1"
+httpdate = "1"
+hyper = { version = "1", features = ["http1", "http2", "server"] }
+hyper-util = { version = "0.1", features = ["tokio", "server", "server-auto", "http1", "http2"] }
+libc = "0.2"
+log = { version = "0.4", features = ["std"] }
+memmap2 = "0.9"
+percent-encoding = "2"
+ring = "0.17"
+rcgen = { version = "0.14", default-features = false, features = ["crypto", "pem", "ring"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12", "logging"] }
+rustls-pki-types = { version = "1", features = ["std"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+str0m = { version = "0.26", default-features = false }
+socket2 = "0.6"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "time", "sync", "signal", "fs", "io-util", "process"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12", "logging"] }
+tower = { version = "0.5", default-features = false, features = ["util"] }
+usbkvm-api.workspace = true
+uuid = { version = "1", features = ["v4"] }
+video.workspace = true
+
+[target.'cfg(target_os = "linux")'.dependencies]
+usbg.workspace = true
+
+[dev-dependencies]
+hyper = { version = "1", features = ["client"] }
+

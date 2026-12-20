@@ -1,0 +1,2455 @@
+<!DOCTYPE html>
+<html lang="en">
+	<head>
+		<meta charset="utf-8">
+		<link rel="icon" href="/kvm/favicon.svg" type="image/svg+xml">
+		<meta name="viewport" content="width=device-width,initial-scale=1.0,interactive-widget=resizes-content">
+		<meta name="color-scheme" content="light dark">
+		<title>UsbKVM</title>
+		<style>
+			:root {
+				color-scheme: light dark;
+
+				--color-page: light-dark(#eef2f7, #10151e);
+				--color-panel: light-dark(#fff, #171e2a);
+				--color-raised: light-dark(#f3f6fa, #242e3e);
+				--color-raised-hover: light-dark(#e3eaf4, #344159);
+				--color-border: light-dark(#c7d1df, #38465b);
+				--color-border-subtle: light-dark(#dce3ec, #2d384a);
+				--color-border-strong: light-dark(#aab8cb, #586883);
+				--color-border-control: light-dark(#78879c, #7788a4);
+				--color-border-control-hover: light-dark(#52637a, #a3b3ca);
+				--color-hover: light-dark(#ecf2f9, #242f41);
+				--color-active: light-dark(#dce6f3, #344359);
+
+				--color-text: light-dark(#152135, #f2f5fa);
+				--color-text-secondary: light-dark(#34435a, #d6e0ee);
+				--color-text-muted: light-dark(#52617a, #adbad0);
+				--color-text-faint: light-dark(#52647e, #a4b1c8);
+
+				--color-accent: light-dark(#245ed4, #699bfc);
+				--color-accent-pressed: #245bd1;
+				--color-accent-hover: #194bb8;
+				--color-accent-soft: light-dark(#e6efff, #223453);
+				--color-active-bg: light-dark(#e4eeff, #203a64);
+				--color-active-text: light-dark(#1948a5, #e0edff);
+				--color-active-icon: light-dark(#1948a5, #9bc1ff);
+				--color-focus: light-dark(#255dcc, #a2c8ff);
+				--color-success: light-dark(#16704c, #61d3a4);
+				--color-success-soft: light-dark(#e3f5ec, #1b382f);
+				--color-warning-text: light-dark(#85500b, #ffca77);
+				--color-warning-soft: light-dark(#fff1d8, #3e3025);
+				--color-danger: light-dark(#b23b48, #f0888e);
+				--color-danger-text: light-dark(#a12a38, #ff9aa2);
+				--color-danger-soft: light-dark(#fce7eb, #402934);
+
+				--radius-sm: 6px;
+				--radius-md: 8px;
+				--radius-lg: 10px;
+				--radius-xl: 12px;
+				--radius-full: 999px;
+
+				--space-1: 4px;
+				--space-2: 8px;
+				--space-3: 12px;
+				--space-4: 16px;
+				--space-6: 24px;
+
+				--font-sans: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+				--font-size-sm: 12px;
+				--font-size-base: 13px;
+				--font-size-md: 14px;
+				--font-size-lg: 15px;
+				--font-size-xl: 16px;
+				--font-weight-regular: 400;
+				--font-weight-medium: 500;
+				--font-weight-semibold: 600;
+
+				--control-height: 32px;
+				--control-height-sm: 28px;
+				--shadow-popover: 0 12px 32px light-dark(#17263c26, #0007);
+			}
+
+			:root[data-theme="light"] { color-scheme: light; }
+			:root[data-theme="dark"] { color-scheme: dark; }
+
+			html, body {
+				font-family: var(--font-sans);
+				font-size: var(--font-size-base);
+				font-weight: var(--font-weight-regular);
+				line-height: 1.5;
+				-webkit-text-size-adjust: 100%;
+				color: var(--color-text);
+				background-color: var(--color-page);
+				margin: 0;
+				padding: 0;
+				height: 100%;
+				overflow: clip;
+				position: relative;
+				overscroll-behavior: none;
+			}
+
+			body {
+				display: grid;
+				grid-template: auto minmax(0, 1fr) / 100%;
+			}
+
+			main {
+				contain: strict;
+			}
+
+			label {
+				user-select: none;
+			}
+
+			button {
+				cursor: pointer;
+				font: inherit;
+				color: inherit;
+			}
+
+			:focus-visible {
+				outline: 2px solid var(--color-focus);
+				outline-offset: 2px;
+			}
+
+			.hidden {
+				display: none !important;
+			}
+
+			/* Controls only for touch screens (the phone keyboard) */
+			@media not (pointer: coarse) {
+				.touch-only {
+					display: none !important;
+				}
+			}
+
+			/* Icons */
+
+			.icon-sprite {
+				position: absolute;
+				width: 0;
+				height: 0;
+				overflow: hidden;
+			}
+
+			.icon {
+				flex: none;
+				width: 16px;
+				height: 16px;
+				fill: none;
+				stroke: currentColor;
+				stroke-width: 1.75;
+				stroke-linecap: round;
+				stroke-linejoin: round;
+			}
+
+			/* Buttons */
+
+			.btn {
+				appearance: none;
+				display: inline-flex;
+				align-items: center;
+				justify-content: center;
+				gap: 6px;
+				box-sizing: border-box;
+				height: var(--control-height);
+				padding: 0 var(--space-3);
+				border: 1px solid transparent;
+				border-radius: var(--radius-sm);
+				background: none;
+				color: var(--color-text-secondary);
+				font-size: var(--font-size-base);
+				font-weight: var(--font-weight-medium);
+				line-height: 1;
+				white-space: nowrap;
+				user-select: none;
+			}
+
+			.btn:disabled {
+				opacity: 0.45;
+				cursor: not-allowed;
+			}
+
+			.btn-ghost {
+				height: var(--control-height-sm);
+				padding: 0 10px;
+			}
+
+			.btn-ghost:hover:not(:disabled) {
+				background-color: var(--color-hover);
+				color: var(--color-text);
+			}
+
+			.btn-ghost:active:not(:disabled) {
+				background-color: var(--color-active);
+			}
+
+			.btn-icon {
+				width: var(--control-height-sm);
+				padding: 0;
+			}
+
+			.btn-secondary {
+				background-color: var(--color-raised);
+				border-color: var(--color-border);
+				color: var(--color-text);
+			}
+
+			.btn-secondary:hover:not(:disabled) {
+				background-color: var(--color-raised-hover);
+			}
+
+			.btn-primary {
+				height: 36px;
+				padding: 0 20px;
+				border-radius: var(--radius-md);
+				background-color: var(--color-accent-pressed);
+				border-color: var(--color-accent-pressed);
+				color: #fff;
+				font-size: var(--font-size-md);
+				font-weight: var(--font-weight-semibold);
+			}
+
+			/* Disabled primary: neutral, not a faded accent */
+			.btn-primary:disabled {
+				opacity: 1;
+				background-color: var(--color-raised);
+				border-color: var(--color-border);
+				color: var(--color-text-muted);
+			}
+
+			/* Full-width button inside a form */
+			.btn-block {
+				width: 100%;
+				height: var(--control-height);
+				font-size: var(--font-size-base);
+				border-radius: var(--radius-sm);
+			}
+
+			.btn-primary:hover:not(:disabled) {
+				background-color: var(--color-accent-hover);
+				border-color: var(--color-accent-hover);
+			}
+
+			.btn-danger {
+				color: var(--color-danger-text);
+			}
+
+			.btn-danger:hover:not(:disabled) {
+				background-color: var(--color-danger-soft);
+				color: var(--color-danger-text);
+			}
+
+			/* Toggle: a checkbox drawn as a compact switch */
+
+			.toggle {
+				display: inline-flex;
+				align-items: center;
+				gap: var(--space-2);
+				cursor: pointer;
+				color: var(--color-text-secondary);
+				font-size: var(--font-size-base);
+				font-weight: var(--font-weight-medium);
+				white-space: nowrap;
+			}
+
+			.toggle > input {
+				position: absolute;
+				opacity: 0;
+				width: 1px;
+				height: 1px;
+				margin: 0;
+				pointer-events: none;
+			}
+
+			.switch {
+				position: relative;
+				flex: none;
+				box-sizing: border-box;
+				width: 28px;
+				height: 16px;
+				border-radius: var(--radius-full);
+				background-color: var(--color-raised-hover);
+				border: 1px solid var(--color-text-faint);
+			}
+
+			.switch::after {
+				content: '';
+				position: absolute;
+				top: 2px;
+				left: 2px;
+				width: 10px;
+				height: 10px;
+				border-radius: 50%;
+				background-color: var(--color-text-secondary);
+			}
+
+			.toggle > input:checked ~ .switch {
+				background-color: var(--color-accent-pressed);
+				border-color: var(--color-accent);
+			}
+
+			.toggle > input:checked ~ .switch::after {
+				left: 14px;
+				background-color: #fff;
+			}
+
+			.toggle > input:focus-visible ~ .switch {
+				outline: 2px solid var(--color-focus);
+				outline-offset: 2px;
+			}
+
+			.toggle:has(> input:disabled) {
+				cursor: not-allowed;
+				opacity: 0.45;
+			}
+
+			/* Form controls */
+
+			select,
+			textarea,
+			input[type="number"],
+			input[type="password"],
+			input[type="text"] {
+				box-sizing: border-box;
+				min-width: 0;
+				height: var(--control-height);
+				padding: 0 10px;
+				border: 1px solid var(--color-border-control);
+				border-radius: var(--radius-sm);
+				background-color: var(--color-raised);
+				color: var(--color-text);
+				font: inherit;
+				font-size: var(--font-size-base);
+			}
+
+			select:has(> option[value=""]:checked) {
+				color: var(--color-text-muted);
+			}
+
+			select {
+				appearance: none;
+				text-overflow: ellipsis;
+				padding-right: 30px;
+				background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%23a1a1aa' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='m6 9 6 6 6-6'/%3E%3C/svg%3E");
+				background-repeat: no-repeat;
+				background-position: right 8px center;
+				background-size: 16px 16px;
+				cursor: pointer;
+			}
+
+			select:hover,
+			textarea:hover,
+			input[type="number"]:hover,
+			input[type="password"]:hover,
+			input[type="text"]:hover {
+				border-color: var(--color-border-control-hover);
+			}
+
+			textarea {
+				height: auto;
+				padding: var(--space-2) 10px;
+				line-height: 1.4;
+				resize: vertical;
+			}
+
+			textarea::placeholder,
+			input::placeholder {
+				color: var(--color-text-muted);
+			}
+
+			input[type="number"] {
+				font-variant-numeric: tabular-nums;
+			}
+
+			input[type="range"] {
+				flex: 1;
+				min-width: 0;
+				margin: 0;
+				accent-color: var(--color-accent);
+			}
+
+			/* Floating tools */
+			.drop {
+				visibility: hidden;
+				position: absolute;
+				top: calc(100% + 8px);
+				left: clamp(8px, var(--drop-left, 8px), 100% - min(384px, 100% - 16px) - 8px);
+				z-index: 10;
+				box-sizing: border-box;
+				width: min(384px, 100% - 16px);
+				max-height: calc(100dvh - 100% - 16px);
+				overflow-y: auto;
+				padding: var(--space-4);
+				background-color: var(--color-panel);
+				border: 1px solid var(--color-border-subtle);
+				border-radius: var(--radius-xl);
+				box-shadow: var(--shadow-popover);
+				color: var(--color-text-secondary);
+			}
+
+			.drop.open { visibility: visible; }
+
+			.drop h2 {
+				margin: 0 0 var(--space-3);
+				color: var(--color-text);
+				font-size: var(--font-size-md);
+				font-weight: var(--font-weight-semibold);
+			}
+
+			/* One grid for every row of a popover: labels left, controls right */
+			.form-grid {
+				display: grid;
+				grid-template-columns: 112px minmax(0, 1fr);
+				align-items: center;
+				column-gap: var(--space-3);
+				row-gap: var(--space-2);
+			}
+
+			.form-grid > label,
+			.form-label {
+				font-size: var(--font-size-base);
+				color: var(--color-text-secondary);
+				white-space: nowrap;
+			}
+
+			.form-grid > select,
+			.form-grid > .form-value,
+			.form-grid > .range-field {
+				min-height: var(--control-height);
+			}
+
+			/* Help under a control, in the value column */
+			.form-hint {
+				grid-column: 2;
+				margin-top: -2px;
+				font-size: var(--font-size-base);
+				line-height: 18px;
+				color: var(--color-text-muted);
+			}
+
+			.form-hint.form-full {
+				grid-column: 1 / -1;
+			}
+
+			/* A value with its status or warning under it */
+			.form-value.form-value-stack {
+				flex-direction: column;
+				align-items: flex-start;
+				gap: 6px;
+				padding: var(--space-1) 0;
+			}
+
+			/* Label of a stacked value: centred on the value's first line (a 23px badge) */
+			.form-label-top {
+				align-self: start;
+				margin-top: 6px;
+			}
+
+			.form-full {
+				grid-column: 1 / -1;
+			}
+
+			.form-section {
+				font-size: var(--font-size-base);
+				line-height: 18px;
+				font-weight: var(--font-weight-semibold);
+				text-transform: uppercase;
+				letter-spacing: 0.06em;
+				color: var(--color-text-secondary);
+			}
+
+			.form-section:not(:first-child) {
+				margin-top: var(--space-2);
+			}
+
+			.form-value {
+				display: flex;
+				align-items: center;
+				gap: var(--space-2);
+			}
+
+			.form-warning {
+				display: flex;
+				align-items: center;
+				gap: 6px;
+				font-size: var(--font-size-sm);
+				line-height: 1.4;
+				color: var(--color-warning-text);
+			}
+
+			.form-warning > .icon {
+				align-self: flex-start;
+				width: 14px;
+				height: 14px;
+				margin-top: 2px;
+			}
+
+			.form-warning-detail {
+				color: var(--color-text-muted);
+			}
+
+			#videoStatsDetail:empty { display: none; }
+			#videoCodecStatus { white-space: normal; }
+
+			.range-field {
+				display: flex;
+				align-items: center;
+				gap: var(--space-2);
+			}
+
+			/* Number with a unit after the box: the value is centered with equal padding */
+			.number-input {
+				flex: none;
+				width: 52px;
+				padding: 0 10px;
+				text-align: center;
+				-moz-appearance: textfield;
+			}
+
+			.number-input::-webkit-inner-spin-button,
+			.number-input::-webkit-outer-spin-button {
+				-webkit-appearance: none;
+				margin: 0;
+			}
+
+			.number-suffix {
+				margin-left: -2px;
+				color: var(--color-text-muted);
+				font-variant-numeric: tabular-nums;
+			}
+
+			/* A grid nested in a row of its parent's: same columns */
+			.form-grid > .form-grid {
+				grid-column: 1 / -1;
+			}
+
+			/* Rows of names with an action or a status at the end */
+			.item-list {
+				display: flex;
+				flex-direction: column;
+				gap: var(--space-1);
+				margin: 0;
+				padding: 0;
+				list-style: none;
+			}
+
+			.item-list > li {
+				display: flex;
+				align-items: center;
+				gap: var(--space-2);
+				min-height: var(--control-height);
+				color: var(--color-text);
+			}
+
+			.item-list > li.item-empty {
+				color: var(--color-text-muted);
+			}
+
+			.item-name {
+				flex: 1;
+				min-width: 0;
+				overflow: hidden;
+				text-overflow: ellipsis;
+				white-space: nowrap;
+			}
+
+			/* Read-only value: a pill without a border, so it cannot pass for a field */
+			.badge {
+				display: inline-flex;
+				align-items: center;
+				max-width: 100%;
+				box-sizing: border-box;
+				padding: 3px 10px;
+				border-radius: var(--radius-full);
+				background-color: var(--color-raised);
+				color: var(--color-text-secondary);
+				font-size: var(--font-size-sm);
+				line-height: 1.4;
+				font-weight: var(--font-weight-medium);
+				font-variant-numeric: tabular-nums;
+				white-space: nowrap;
+				overflow: hidden;
+				text-overflow: ellipsis;
+			}
+
+			.badge-strong {
+				color: var(--color-text);
+				font-weight: var(--font-weight-semibold);
+			}
+
+			/* Busy state for async buttons */
+
+			@keyframes async-running-background {
+				0% {
+					background-position-x: 100%;
+				}
+				100% {
+					background-position-x: 0%;
+				}
+			}
+
+			.async-running {
+				position: relative;
+				cursor: default !important;
+			}
+
+			.async-running::after {
+				content: ' ';
+				pointer-events: none;
+				position: absolute;
+				inset: 0;
+				border-radius: inherit;
+				background: linear-gradient(to right, transparent, rgba(255, 255, 255, 0.35), transparent, rgba(255, 255, 255, 0.35));
+				background-size: 300% 100%;
+				background-repeat: no-repeat;
+				animation: async-running-background 1500ms linear infinite;
+			}
+
+			/* Console header and controls */
+			.top {
+				position: relative;
+				z-index: 5;
+			}
+
+			.toolbar-container {
+				display: flex;
+				align-items: center;
+				gap: var(--space-3);
+				padding: 0 var(--space-2);
+				background: var(--color-panel);
+				border-bottom: 1px solid var(--color-border-subtle);
+			}
+
+			.toolbar-container.closed { display: none; }
+
+			.device-name {
+				display: flex;
+				align-items: center;
+				flex: none;
+				gap: 6px;
+				margin: 0;
+				font-size: var(--font-size-md);
+				font-weight: 650;
+				letter-spacing: -0.025em;
+			}
+
+			.device-mark {
+				display: grid;
+				width: 24px;
+				height: 24px;
+				place-items: center;
+				border-radius: var(--radius-sm);
+				background-color: var(--color-accent-pressed);
+				color: white;
+			}
+
+			.toolbar {
+				display: flex;
+				align-items: center;
+				flex: 1;
+				gap: var(--space-1);
+				min-height: 39px;
+			}
+
+			.toolbar-action {
+				position: relative;
+				height: 32px;
+				padding: 0 var(--space-2);
+				border-color: var(--color-border-subtle);
+				background: var(--color-panel);
+			}
+
+			.toolbar-action:hover { background-color: var(--color-hover); }
+
+			.toolbar-action[aria-expanded="true"],
+			.toolbar-action[aria-pressed="true"] {
+				border-color: transparent;
+				background-color: var(--color-active-bg);
+				color: var(--color-active-text);
+			}
+
+			.toolbar-spacer { flex: 1; }
+
+			.toolbar-menu.drop {
+				left: auto;
+				right: var(--space-2);
+				width: 168px;
+				padding: var(--space-1);
+			}
+
+			.toolbar-menu .btn {
+				width: 100%;
+				justify-content: flex-start;
+				height: var(--control-height);
+			}
+
+			/* Settings live in one modal drawer, with the device controls in sections. */
+			.settings-drawer {
+				position: fixed;
+				inset: 0 0 0 auto;
+				box-sizing: border-box;
+				width: min(556px, 100%);
+				max-width: none;
+				height: 100%;
+				max-height: none;
+				margin: 0;
+				padding: 0;
+				border: 0;
+				border-left: 1px solid var(--color-border-subtle);
+				background: var(--color-page);
+				color: var(--color-text);
+				box-shadow: var(--shadow-popover);
+				overflow: hidden;
+			}
+
+			.settings-drawer[open] { display: flex; flex-direction: column; }
+			.settings-drawer::backdrop { background: light-dark(#17263c45, #070b137a); }
+
+			.settings-header {
+				display: flex;
+				align-items: center;
+				justify-content: space-between;
+				min-height: 54px;
+				padding: 0 var(--space-4);
+				border-bottom: 1px solid var(--color-border-subtle);
+				background-color: var(--color-panel);
+			}
+
+			.settings-header h2 {
+				display: flex;
+				align-items: center;
+				gap: 9px;
+				margin: 0;
+				font-size: var(--font-size-xl);
+				font-weight: var(--font-weight-semibold);
+			}
+
+			.settings-body {
+				display: grid;
+				grid-template-columns: 132px minmax(0, 1fr);
+				flex: 1;
+				min-height: 0;
+			}
+
+			.settings-nav,
+			.settings-content {
+				overflow: auto;
+				overscroll-behavior: contain;
+			}
+
+			.settings-nav {
+				display: flex;
+				flex-direction: column;
+				gap: var(--space-1);
+				padding: var(--space-3) var(--space-2);
+				border-right: 1px solid var(--color-border-subtle);
+				background: var(--color-panel);
+			}
+
+			.settings-nav > .btn { flex: none; justify-content: flex-start; height: 36px; gap: 8px; }
+
+			.settings-nav > .btn[aria-current="true"] {
+				color: var(--color-active-text);
+				background: var(--color-active-bg);
+			}
+
+			.settings-content { padding: var(--space-4); }
+
+			.settings-section {
+				padding: var(--space-4);
+				border: 1px solid var(--color-border-subtle);
+				border-radius: var(--radius-xl);
+				background: var(--color-panel);
+			}
+
+			.settings-section h3 {
+				margin: 0 0 var(--space-4);
+				font-size: var(--font-size-lg);
+				font-weight: var(--font-weight-semibold);
+			}
+
+			.settings-section .form-grid { row-gap: var(--space-3); }
+			.settings-section .form-grid + h3 { margin-top: var(--space-6); }
+			.settings-section label:not(.toggle) { white-space: normal; }
+			.settings-section p { margin: 0; }
+			.settings-drawer .notice-area { z-index: 20; }
+
+			/* The keys panel is hidden by default on desktop. */
+			.overlay-area.keys-off,
+			.overlay-area.keys-off ~ .overlay-drop-area {
+				display: none;
+			}
+
+			/* Tab at the top center while the bar is hidden; the button is the larger hit area */
+			.toolbar-handle {
+				display: none;
+				position: absolute;
+				top: 0;
+				left: calc(50% - 22px);
+				width: 44px;
+				height: 24px;
+				padding: 0;
+				border: none;
+				background: none;
+				align-items: flex-start;
+				justify-content: center;
+				color: var(--color-text-secondary);
+			}
+
+			.toolbar-handle-tab {
+				display: flex;
+				align-items: center;
+				justify-content: center;
+				box-sizing: border-box;
+				width: 44px;
+				height: 20px;
+				border: 1px solid var(--color-border-strong);
+				border-top: none;
+				border-radius: 0 0 var(--radius-md) var(--radius-md);
+				background-color: var(--color-raised);
+			}
+
+			.toolbar-handle-tab > .icon {
+				width: 16px;
+				height: 16px;
+			}
+
+			.toolbar-handle:hover {
+				color: var(--color-text);
+			}
+
+			.toolbar-handle:focus-visible {
+				outline: none;
+			}
+
+			.toolbar-handle:focus-visible > .toolbar-handle-tab {
+				outline: 2px solid var(--color-focus);
+				outline-offset: 2px;
+			}
+
+			.toolbar-handle:hover > .toolbar-handle-tab {
+				background-color: var(--color-raised-hover);
+			}
+
+			.toolbar-container.closed + .toolbar-handle {
+				display: flex;
+			}
+
+			/* Under the send button: why it is disabled, shown only while no layout is chosen */
+			.layout-hint {
+				margin-top: 0;
+				font-size: var(--font-size-base);
+				line-height: 18px;
+				color: var(--color-text-secondary);
+			}
+
+			/* The layout hint shows only while no layout is chosen */
+			body:not(:has(#layout-select > option[value=""]:checked)) .layout-hint {
+				display: none;
+			}
+
+			/* Screen */
+
+			.screen-container {
+				display: grid;
+				grid-template: minmax(0, 1fr) / minmax(0, 1fr);
+				box-sizing: border-box;
+				background-color: var(--color-page);
+				height: 100%;
+			}
+
+			.screen-container:not(.fit-screen) {
+				overflow: auto;
+			}
+
+			.screen-container.fit-screen > .screen {
+				max-width: 100%;
+				max-height: 100%;
+			}
+
+			.screen {
+				position: relative;
+				display: flex;
+				margin: auto;
+				background-color: #000;
+				appearance: none;
+				border: none;
+				outline: none;
+				color: transparent;
+				caret-color: transparent;
+			}
+
+			.screen:active,
+			.screen:focus {
+				outline: none !important;
+				box-shadow: none !important;
+			}
+
+			.screen:focus {
+				cursor: url("/kvm/x-cursor.svg") 8 8, crosshair;
+			}
+
+			.screen:not(:focus) {
+				cursor: pointer;
+			}
+
+			.pointer-hidden:focus,
+			.pointer-relative:focus {
+				cursor: none !important;
+			}
+
+			/* Status cards over the screen (USB disconnected, no video) */
+
+			.blocking-overlay {
+				position: absolute;
+				inset: 0;
+				display: flex;
+				flex-direction: column;
+				gap: var(--space-4);
+				justify-content: center;
+				align-items: center;
+				padding: var(--space-4);
+				pointer-events: none;
+			}
+
+			.status-card {
+				display: flex;
+				flex-direction: column;
+				align-items: center;
+				box-sizing: border-box;
+				width: 340px;
+				max-width: 100%;
+				padding: var(--space-6);
+				background-color: var(--color-panel);
+				border: 1px solid var(--color-border-subtle);
+				border-radius: var(--radius-xl);
+				box-shadow: var(--shadow-popover);
+				text-align: center;
+				pointer-events: auto;
+			}
+
+			/* 24px icon in a tinted 44px circle: red for USB, amber for video */
+			.status-icon {
+				display: flex;
+				align-items: center;
+				justify-content: center;
+				width: 44px;
+				height: 44px;
+				margin-bottom: var(--space-3);
+				border-radius: 50%;
+			}
+
+			.status-icon > .icon {
+				width: 24px;
+				height: 24px;
+			}
+
+			.status-icon-danger {
+				color: var(--color-danger-text);
+				background-color: var(--color-danger-soft);
+			}
+
+			.status-icon-warning {
+				color: var(--color-warning-text);
+				background-color: var(--color-warning-soft);
+			}
+
+			.status-title {
+				font-size: var(--font-size-xl);
+				line-height: 22px;
+				font-weight: var(--font-weight-semibold);
+				color: var(--color-text);
+			}
+
+			.status-text {
+				margin-top: var(--space-1);
+				font-size: var(--font-size-base);
+				color: var(--color-text-muted);
+			}
+
+			.status-card > .btn {
+				margin-top: var(--space-4);
+			}
+
+			/* Lock screen (lock.rs): over everything until the password is entered */
+
+			.lock-screen {
+				position: fixed;
+				inset: 0;
+				z-index: 1000;
+				display: flex;
+				align-items: center;
+				justify-content: center;
+				padding: var(--space-4);
+				background-color: var(--color-page);
+			}
+
+			body:is([data-locked], [data-mode="setup"]) > :is(header, main) {
+				visibility: hidden;
+			}
+
+			/* Setup page (setup.rs): the only page on the Pi's setup network */
+
+			.setup-screen {
+				position: fixed;
+				inset: 0;
+				z-index: 1000;
+				overflow-y: auto;
+				padding: var(--space-6) var(--space-4);
+				background-color: var(--color-page);
+			}
+
+			.setup-card {
+				display: flex;
+				flex-direction: column;
+				align-items: center;
+				box-sizing: border-box;
+				width: 420px;
+				max-width: 100%;
+				margin: 0 auto;
+				padding: var(--space-6);
+				background-color: var(--color-panel);
+				border: 1px solid var(--color-border-subtle);
+				border-radius: var(--radius-xl);
+				text-align: center;
+			}
+
+			.setup-card .status-title {
+				margin: 0;
+			}
+
+			.setup-result {
+				box-sizing: border-box;
+				width: 100%;
+				margin-top: var(--space-4);
+				padding: var(--space-3);
+				border-radius: var(--radius-md);
+				text-align: left;
+				font-size: var(--font-size-base);
+			}
+
+			.setup-result-title {
+				font-weight: var(--font-weight-semibold);
+				color: var(--color-text);
+			}
+
+			.setup-result-detail {
+				margin-top: var(--space-1);
+				color: var(--color-text-secondary);
+			}
+
+			.setup-result-busy {
+				background-color: var(--color-accent-soft);
+			}
+
+			.setup-result-ok {
+				background-color: var(--color-success-soft);
+			}
+
+			.setup-result-error {
+				background-color: var(--color-danger-soft);
+			}
+
+			.setup-result-error .setup-result-title {
+				color: var(--color-danger-text);
+			}
+
+			.setup-list-head {
+				display: flex;
+				align-items: center;
+				justify-content: space-between;
+				width: 100%;
+				margin-top: var(--space-4);
+			}
+
+			.setup-list-title {
+				font-size: var(--font-size-sm);
+				font-weight: var(--font-weight-semibold);
+				color: var(--color-text-muted);
+				text-transform: uppercase;
+				letter-spacing: 0.04em;
+			}
+
+			.setup-networks {
+				display: flex;
+				flex-direction: column;
+				gap: var(--space-1);
+				width: 100%;
+				margin: var(--space-2) 0 0;
+				padding: 0;
+				list-style: none;
+			}
+
+			.setup-networks-empty {
+				padding: var(--space-3) 0;
+				font-size: var(--font-size-base);
+				color: var(--color-text-muted);
+			}
+
+			.setup-network {
+				display: flex;
+				align-items: center;
+				justify-content: space-between;
+				gap: var(--space-3);
+				box-sizing: border-box;
+				width: 100%;
+				min-height: 44px;
+				padding: 0 var(--space-3);
+				border: 1px solid var(--color-border);
+				border-radius: var(--radius-md);
+				background-color: var(--color-raised);
+				color: var(--color-text);
+				font: inherit;
+				font-size: var(--font-size-md);
+				text-align: left;
+				cursor: pointer;
+			}
+
+			.setup-network:hover {
+				border-color: var(--color-border-control-hover);
+			}
+
+			.setup-network[aria-pressed="true"] {
+				border-color: var(--color-accent);
+				background-color: var(--color-active-bg);
+			}
+
+			.setup-network-name {
+				min-width: 0;
+				overflow: hidden;
+				text-overflow: ellipsis;
+				white-space: nowrap;
+			}
+
+			.setup-network-meta {
+				display: flex;
+				flex: none;
+				align-items: center;
+				gap: var(--space-2);
+				color: var(--color-text-muted);
+			}
+
+			.setup-network-lock > .icon {
+				width: 14px;
+				height: 14px;
+			}
+
+			/* Signal strength: four bars, data-level of them lit */
+			.signal {
+				display: inline-flex;
+				align-items: flex-end;
+				gap: 2px;
+				height: 14px;
+			}
+
+			.signal > i {
+				width: 3px;
+				border-radius: 1px;
+				background-color: var(--color-text-secondary);
+				opacity: 0.3;
+			}
+
+			.signal > i:nth-child(1) { height: 25%; }
+			.signal > i:nth-child(2) { height: 50%; }
+			.signal > i:nth-child(3) { height: 75%; }
+			.signal > i:nth-child(4) { height: 100%; }
+
+			.signal[data-level="1"] > i:nth-child(-n + 1),
+			.signal[data-level="2"] > i:nth-child(-n + 2),
+			.signal[data-level="3"] > i:nth-child(-n + 3),
+			.signal[data-level="4"] > i {
+				opacity: 1;
+			}
+
+			.setup-picker {
+				display: flex;
+				flex-direction: column;
+				align-items: center;
+				width: 100%;
+			}
+
+			.setup-picker > #setupOtherButton {
+				margin-top: var(--space-2);
+			}
+
+			.setup-form {
+				display: flex;
+				flex-direction: column;
+				align-items: stretch;
+				gap: var(--space-2);
+				width: 100%;
+				margin-top: var(--space-4);
+				text-align: left;
+			}
+
+			.setup-form > label {
+				font-size: var(--font-size-sm);
+				color: var(--color-text-secondary);
+			}
+
+			.setup-form > input {
+				width: 100%;
+				height: 40px;
+				font-size: var(--font-size-xl);
+			}
+
+			.setup-form > .btn {
+				height: 40px;
+				margin-top: var(--space-2);
+			}
+
+			.lock-card {
+				margin: 0;
+			}
+
+			.lock-card .status-title {
+				margin: 0;
+			}
+
+			.status-icon-accent {
+				color: var(--color-active-icon);
+				background-color: var(--color-accent-soft);
+			}
+
+			.lock-card > input {
+				width: 100%;
+				height: 36px;
+				margin-top: var(--space-4);
+				font-size: var(--font-size-md);
+			}
+
+			.lock-error {
+				min-height: 18px;
+				margin-top: var(--space-2);
+				font-size: var(--font-size-sm);
+				line-height: 18px;
+				color: var(--color-danger-text);
+			}
+
+			.lock-card > .btn {
+				width: 100%;
+				margin-top: var(--space-2);
+			}
+
+			body[data-usb-attached="1"] .usb-detached-status,
+			body:not([data-usb-attached]) .usb-detached-status,
+			body[data-usb-attached="0"] .no-signal-status,
+			body:not([data-video="failed"]) .no-signal-status {
+				display: none;
+			}
+
+			body[data-usb-attached="0"] .screen {
+				opacity: 40%;
+				pointer-events: none;
+			}
+
+			/* The USB button reads as a status while USB is disconnected */
+			body[data-usb-attached="0"] .usb-on-label,
+			body:not([data-usb-attached="0"]) .usb-off-label {
+				display: none;
+			}
+
+			body[data-usb-attached="0"] #usb-detach:disabled {
+				opacity: 1;
+				cursor: default;
+				color: var(--color-text-muted);
+			}
+
+			/* USB disconnected: the whole keys panel is paused, lock LEDs off */
+			body[data-usb-attached="0"] .overlay {
+				opacity: 0.4;
+				pointer-events: none;
+			}
+
+			@media (max-width: 760px) {
+				.toolbar-action {
+					width: 38px;
+					padding: 0;
+				}
+
+				.toolbar-action > span { display: none; }
+			}
+
+			@media (max-width: 480px) {
+				.toolbar-container { padding-inline: 0; }
+				.device-name, .toolbar-spacer { display: none; }
+
+				.toolbar {
+					display: grid;
+					grid-template-columns: repeat(8, minmax(0, 1fr));
+					gap: 0;
+				}
+
+				.toolbar-action { width: 100%; border-color: transparent; }
+			}
+
+			@media (pointer: coarse) {
+				.toolbar-action, .toolbar-menu .btn, .toolbar-handle { height: 44px; }
+			}
+
+			@media (max-width: 600px) {
+				.settings-body { grid-template-columns: minmax(0, 1fr); grid-template-rows: auto minmax(0, 1fr); }
+				.settings-nav {
+					flex-direction: row;
+					overflow-x: auto;
+					border-right: 0;
+					border-bottom: 1px solid var(--color-border-subtle);
+				}
+				.settings-nav > .btn { height: 44px; }
+				.settings-header .btn-icon { width: 44px; height: 44px; }
+				.settings-content { --control-height: 44px; padding: var(--space-3); }
+				.settings-section :is(input[type="text"], input[type="password"], select),
+				.drop textarea,
+				.lock-card > input { font-size: var(--font-size-xl); }
+
+				.drop { --control-height: 44px; }
+			}
+
+			/* Errors and hints over the screen */
+
+			.notice-area {
+				position: absolute;
+				left: 50%;
+				bottom: var(--space-4);
+				transform: translateX(-50%);
+				display: flex;
+				flex-direction: column;
+				gap: var(--space-2);
+				align-items: center;
+				width: max-content;
+				max-width: calc(100% - 2 * var(--space-4));
+				z-index: 3;
+				pointer-events: none;
+			}
+
+			.notice {
+				box-sizing: border-box;
+				max-width: 100%;
+				padding: var(--space-2) var(--space-3);
+				border-radius: var(--radius-md);
+				background-color: var(--color-panel);
+				border: 1px solid var(--color-border-subtle);
+				box-shadow: var(--shadow-popover);
+				color: var(--color-text);
+				font-size: var(--font-size-base);
+				pointer-events: auto;
+				cursor: pointer;
+			}
+
+			.notice-error {
+				border-color: var(--color-danger);
+			}
+
+			/* The last image stays on the canvas while the stream reconnects */
+			.video-reconnecting {
+				position: absolute;
+				top: var(--space-3);
+				left: 50%;
+				transform: translateX(-50%);
+				z-index: 2;
+				color: var(--color-warning-text);
+				background-color: var(--color-panel);
+				pointer-events: none;
+			}
+
+			body:not([data-video-state="reconnecting"]) .video-reconnecting,
+			body[data-video="failed"] .video-reconnecting {
+				display: none;
+			}
+
+			body[data-video-state="reconnecting"] .screen {
+				opacity: 70%;
+			}
+
+			/* An AI agent is working (or paused): the Agents button lights up */
+			body[data-agent="active"] #agentsButton {
+				color: var(--color-active-icon);
+			}
+
+			body[data-agent="paused"] #agentsButton {
+				color: var(--color-warning-text);
+			}
+
+			body[data-agent] #agentsButton::after {
+				content: '';
+				position: absolute;
+				top: 5px;
+				right: 6px;
+				width: 7px;
+				height: 7px;
+				border-radius: 50%;
+				background-color: currentColor;
+				box-shadow: 0 0 0 2px var(--color-panel);
+			}
+
+			/* ---- overlay ---- */
+			/* Special-keys panel over the screen. Placement: .left/.right/.top/.bottom; .fixed when it fits
+			   next to the screen image (overlay.rs sets --overlay-distance-*), otherwise over the image's edge. */
+
+			.overlay-area {
+				--key-rest: var(--color-panel);
+				--key-border: var(--color-border);
+
+				position: absolute;
+				display: flex;
+				justify-content: center;
+				padding: var(--space-2);
+				pointer-events: none;
+			}
+
+			.overlay-area:is(.left, .right) {
+				flex-direction: column;
+				top: 0;
+				bottom: 0;
+			}
+
+			.overlay-area:is(.top, .bottom) {
+				flex-direction: row;
+				left: 0;
+				right: 0;
+			}
+
+			.overlay-area.left {
+				left: 0;
+			}
+
+			.overlay-area.right {
+				right: 0;
+			}
+
+			.overlay-area.top {
+				top: 0;
+			}
+
+			.overlay-area.bottom {
+				bottom: 0;
+			}
+
+			/* Next to the image: the panel's inner edge touches the image's edge */
+			.overlay-area.fixed.left,
+			.overlay-drop-area.fixed.left {
+				left: auto;
+				right: calc(50% + var(--overlay-distance-left));
+			}
+
+			.overlay-area.fixed.right,
+			.overlay-drop-area.fixed.right {
+				right: auto;
+				left: calc(50% + var(--overlay-distance-right));
+			}
+
+			.overlay-area.fixed.top,
+			.overlay-drop-area.fixed.top {
+				top: auto;
+				bottom: calc(50% + var(--overlay-distance-top));
+			}
+
+			.overlay-area.fixed.bottom,
+			.overlay-drop-area.fixed.bottom {
+				bottom: auto;
+				top: calc(50% + var(--overlay-distance-bottom));
+			}
+
+			.overlay-area.closed:not(.fixed) {
+				padding: 0;
+			}
+
+			.overlay-area.closed:not(.fixed) .overlay-buttons {
+				visibility: hidden;
+				transition: visibility 500ms linear 500ms;
+			}
+
+			.overlay {
+				pointer-events: auto;
+				position: relative;
+				max-width: 100%;
+				transition: left 50ms ease-in-out, right 50ms ease-in-out, top 50ms ease-in-out, bottom 50ms ease-in-out, translate 50ms ease-in-out;
+			}
+
+			.overlay-area:is(.left, .right) .overlay {
+				top: clamp(calc(-50% + var(--overlay-offset-clamp-y)), var(--overlay-offset), calc(50% - var(--overlay-offset-clamp-y)));
+			}
+
+			.overlay-area:is(.top, .bottom) .overlay {
+				left: clamp(calc(-50% + var(--overlay-offset-clamp-x)), var(--overlay-offset), calc(50% - var(--overlay-offset-clamp-x)));
+			}
+
+			.overlay-area:not(.closed):not(.fixed).left .overlay {
+				left: 0;
+			}
+
+			.overlay-area:not(.closed):not(.fixed).right .overlay {
+				right: 0;
+			}
+
+			.overlay-area:not(.closed):not(.fixed).top .overlay {
+				top: 0;
+			}
+
+			.overlay-area:not(.closed):not(.fixed).bottom .overlay {
+				bottom: 0;
+			}
+
+			/* Collapsed: the keys slide out, the grip stays at the edge */
+			.overlay-area.closed:not(.fixed).left .overlay {
+				left: -100%;
+			}
+
+			.overlay-area.closed:not(.fixed).right .overlay {
+				right: -100%;
+			}
+
+			/* The area's height follows the panel, so a percentage top or bottom would not move it */
+			.overlay-area.closed:not(.fixed).top .overlay {
+				translate: 0 -100%;
+			}
+
+			.overlay-area.closed:not(.fixed).bottom .overlay {
+				translate: 0 100%;
+			}
+
+			.overlay-buttons {
+				display: flex;
+				gap: var(--space-2);
+				padding: var(--space-2);
+				border: 1px solid var(--color-border);
+				border-radius: var(--radius-xl);
+				background: var(--color-panel);
+				box-shadow: var(--shadow-popover);
+			}
+
+			.key-group {
+				display: flex;
+				flex-wrap: wrap;
+				gap: var(--space-1);
+			}
+
+			.key-group-label {
+				display: none;
+			}
+
+			.overlay-area:is(.left, .right) .overlay-buttons {
+				flex-direction: column;
+				box-sizing: border-box;
+				width: 256px;
+				gap: var(--space-3);
+				padding: var(--space-3);
+			}
+
+			.overlay-area:is(.left, .right) .key-group {
+				display: grid;
+				grid-template-columns: repeat(4, minmax(0, 1fr));
+			}
+
+			.overlay-area:is(.left, .right) .key-group .key {
+				gap: var(--space-1);
+				padding-inline: var(--space-1);
+			}
+
+			.overlay-area:is(.left, .right) .key-shortcuts {
+				grid-template-columns: repeat(2, minmax(0, 1fr));
+				gap: var(--space-2);
+			}
+
+			.overlay-area:is(.left, .right) .key-group-label {
+				display: block;
+				grid-column: 1 / -1;
+				margin-bottom: var(--space-1);
+				color: var(--color-text-muted);
+				font-size: var(--font-size-sm);
+				font-weight: var(--font-weight-semibold);
+				line-height: 1.25;
+			}
+
+			.overlay-area:is(.left, .right) .key-shortcuts .key-group-label {
+				margin-bottom: 0;
+			}
+
+			.overlay-area:is(.left, .right) .key-modifiers {
+				grid-template-columns: repeat(3, minmax(0, 1fr));
+			}
+
+			.overlay-area:is(.left, .right) .key-modifiers > .touch-only {
+				grid-column: 1 / -1;
+			}
+
+			.overlay-area:is(.top, .bottom) .overlay-buttons {
+				flex-wrap: wrap;
+				justify-content: center;
+			}
+
+			/* Keys: one look for every state, in both styles */
+
+			.overlay-buttons .key {
+				appearance: none;
+				display: flex;
+				align-items: center;
+				justify-content: center;
+				gap: 6px;
+				box-sizing: border-box;
+				min-width: 44px;
+				min-height: 32px;
+				padding: 6px var(--space-2);
+				border: 1px solid var(--color-border-subtle);
+				border-radius: var(--radius-sm);
+				background-color: var(--color-raised);
+				color: var(--color-text);
+				font-size: var(--font-size-base);
+				font-weight: var(--font-weight-medium);
+				line-height: 1.4;
+				white-space: nowrap;
+				user-select: none;
+			}
+
+			.overlay-buttons .key[data-vkey$=":toggle"] {
+				position: relative;
+				background-color: var(--color-accent-soft);
+				border-color: transparent;
+				color: var(--color-active-text);
+				font-weight: var(--font-weight-semibold);
+			}
+
+			.overlay-area:is(.top, .bottom) .key[data-vkey$=":toggle"] {
+				padding-inline: 18px;
+			}
+
+			.key-shortcuts .key {
+				background-color: var(--color-panel);
+				border-color: var(--color-border-strong);
+			}
+
+			.overlay-buttons .key:hover {
+				background-color: var(--color-raised-hover);
+			}
+
+			.overlay-buttons .key:active {
+				background-color: var(--color-active);
+			}
+
+			.overlay-buttons .key:focus-visible {
+				outline: 2px solid var(--color-focus);
+				outline-offset: 1px;
+			}
+
+			/* Latched modifier (Ctrl, Alt, Meta) or a key being sent: keeps the accent under the pointer */
+			.overlay-buttons .key.pressed {
+				background-color: var(--color-accent-pressed);
+				border-color: var(--color-accent);
+				color: #fff;
+			}
+
+			/* Latched modifier: a pin in the key's padding, so holding does not rest on colour alone */
+			.overlay-buttons .key[data-vkey$=":toggle"].pressed::after {
+				content: '';
+				position: absolute;
+				top: 50%;
+				right: 6px;
+				transform: translateY(-50%);
+				width: 10px;
+				height: 10px;
+				background-color: currentColor;
+				-webkit-mask: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%23000' stroke-width='3' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M12 17v5'/%3E%3Cpath d='M9 10.76a2 2 0 0 1-1.11 1.79l-1.78.9A2 2 0 0 0 5 15.24V16a1 1 0 0 0 1 1h12a1 1 0 0 0 1-1v-.76a2 2 0 0 0-1.11-1.79l-1.78-.9A2 2 0 0 1 15 10.76V7a1 1 0 0 1 1-1 2 2 0 0 0 0-4H8a2 2 0 0 0 0 4 1 1 0 0 1 1 1z'/%3E%3C/svg%3E") center / contain no-repeat;
+				mask: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%23000' stroke-width='3' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M12 17v5'/%3E%3Cpath d='M9 10.76a2 2 0 0 1-1.11 1.79l-1.78.9A2 2 0 0 0 5 15.24V16a1 1 0 0 0 1 1h12a1 1 0 0 0 1-1v-.76a2 2 0 0 0-1.11-1.79l-1.78-.9A2 2 0 0 1 15 10.76V7a1 1 0 0 1 1-1 2 2 0 0 0 0-4H8a2 2 0 0 0 0 4 1 1 0 0 1 1 1z'/%3E%3C/svg%3E") center / contain no-repeat;
+			}
+
+			.overlay-buttons .key.pressed:hover {
+				background-color: var(--color-accent-hover);
+			}
+
+			/* The lock LED is a ring when off and filled when on. */
+			.overlay-buttons .key-lock::before {
+				content: '';
+				flex: none;
+				box-sizing: border-box;
+				width: 8px;
+				height: 8px;
+				border-radius: 50%;
+				border: 1.5px solid var(--color-text-faint);
+			}
+
+			.overlay-buttons .key.locked::before {
+				border-color: var(--color-success);
+				background-color: var(--color-success);
+			}
+
+			body[data-usb-attached="0"] .overlay-buttons .key.locked::before {
+				border-color: var(--color-text-faint);
+				background-color: transparent;
+			}
+
+			.overlay-buttons .key:disabled {
+				opacity: 0.45;
+				cursor: not-allowed;
+			}
+
+			/* Grip: collapses the panel, drag it to move the panel */
+
+			.overlay-grip {
+				appearance: none;
+				display: flex;
+				align-items: center;
+				justify-content: center;
+				box-sizing: border-box;
+				padding: 0;
+				border: 1px solid var(--key-border);
+				border-radius: var(--radius-md);
+				background-color: var(--key-rest);
+				color: var(--color-text-secondary);
+				-webkit-backdrop-filter: blur(8px);
+				backdrop-filter: blur(8px);
+			}
+
+			.overlay-grip:hover {
+				background-color: var(--color-raised-hover);
+				color: var(--color-text);
+			}
+
+			.overlay-grip > .icon {
+				width: 16px;
+				height: 16px;
+			}
+
+			.overlay-area.fixed .overlay-grip {
+				visibility: hidden;
+				pointer-events: none;
+			}
+
+			.overlay-area.slim.fixed .overlay-grip {
+				display: none;
+			}
+
+			.overlay-area.closed.top .overlay-grip > .icon,
+			.overlay-area:not(.closed).bottom .overlay-grip > .icon {
+				transform: rotate(90deg);
+			}
+
+			.overlay-area.closed.right .overlay-grip > .icon,
+			.overlay-area:not(.closed).left .overlay-grip > .icon {
+				transform: rotate(180deg);
+			}
+
+			.overlay-area.closed.bottom .overlay-grip > .icon,
+			.overlay-area:not(.closed).top .overlay-grip > .icon {
+				transform: rotate(-90deg);
+			}
+
+			/* Squares: the grouped panel, the grip outside it */
+
+			.overlay-area.squares .overlay-grip {
+				position: absolute;
+			}
+
+			/* Collapse tab: 32x48, a 24px tab on the panel's edge while open, 8px from the screen's edge once collapsed */
+			.overlay-area.squares:is(.left, .right) .overlay-grip {
+				width: 32px;
+				height: 48px;
+				top: calc(50% - 24px);
+			}
+
+			.overlay-area.squares:is(.top, .bottom) .overlay-grip {
+				width: 48px;
+				height: 32px;
+				left: calc(50% - 24px);
+			}
+
+			.overlay-area.squares.left .overlay-grip {
+				right: -38px;
+			}
+
+			.overlay-area.squares.right .overlay-grip {
+				left: -38px;
+			}
+
+			.overlay-area.squares.top .overlay-grip {
+				bottom: -38px;
+			}
+
+			.overlay-area.squares.bottom .overlay-grip {
+				top: -38px;
+			}
+
+			.overlay-area.squares.left:not(.closed) .overlay-grip {
+				right: -23px;
+				width: 24px;
+				border-left: 0;
+				border-radius: 0 var(--radius-md) var(--radius-md) 0;
+			}
+
+			.overlay-area.squares.right:not(.closed) .overlay-grip {
+				left: -23px;
+				width: 24px;
+				border-right: 0;
+				border-radius: var(--radius-md) 0 0 var(--radius-md);
+			}
+
+			.overlay-area.closed.squares.left .overlay-grip {
+				right: -40px;
+			}
+
+			.overlay-area.closed.squares.right .overlay-grip {
+				left: -40px;
+			}
+
+			.overlay-area.closed.squares.top .overlay-grip {
+				bottom: -40px;
+			}
+
+			.overlay-area.closed.squares.bottom .overlay-grip {
+				top: -40px;
+			}
+
+			/* Slim: a compact strip; the grip is its last item */
+
+			.overlay-area.slim .overlay {
+				display: flex;
+				gap: 6px;
+				min-width: 0;
+			}
+
+			.overlay-area.slim:is(.left, .right) .overlay {
+				flex-direction: column;
+			}
+
+			.overlay-area.slim:is(.top, .bottom) .overlay {
+				flex-direction: row;
+			}
+
+			.overlay-area.slim .overlay-buttons {
+				min-width: 0;
+			}
+
+			.overlay-area.slim:is(.left, .right) .overlay-buttons {
+				width: 244px;
+				padding: var(--space-2);
+				gap: var(--space-2);
+			}
+
+			@media (min-height: 600px) {
+				.overlay-area.slim:is(.left, .right) .overlay-buttons {
+					display: grid;
+					grid-template-columns: repeat(2, max-content);
+					width: auto;
+					padding: var(--space-1);
+					gap: var(--space-1);
+				}
+
+				.overlay-area.slim:is(.left, .right) .key-group {
+					display: contents;
+				}
+
+				.overlay-area.slim:is(.left, .right) .key-group-label {
+					display: none;
+				}
+
+				.overlay-area.slim:is(.left, .right) .key-group .key {
+					writing-mode: vertical-lr;
+					min-width: 32px;
+					min-height: 44px;
+					padding: var(--space-2) var(--space-1);
+				}
+
+				.overlay-area.slim:is(.left, .right) .key[data-vkey$=":toggle"] {
+					padding-inline: 18px;
+				}
+
+				.overlay-area.slim:is(.left, .right) .key[data-vkey$=":toggle"].pressed::after {
+					top: auto;
+					right: calc(50% - 5px);
+					bottom: 6px;
+					transform: none;
+				}
+
+				.overlay-area.slim:is(.left, .right) .key-modifiers > .touch-only {
+					grid-column: auto;
+				}
+			}
+
+			@media (max-height: 420px) {
+				.overlay-area:is(.left, .right) .overlay-buttons {
+					gap: var(--space-2);
+					padding: var(--space-2);
+				}
+
+				.overlay-area:is(.left, .right) .key-group-label {
+					display: none;
+				}
+			}
+
+			.overlay-area.slim:is(.left, .right) .overlay-grip {
+				width: 32px;
+				height: 32px;
+			}
+
+			.overlay-area.slim:is(.top, .bottom) .overlay-grip {
+				width: 32px;
+				min-height: 32px;
+			}
+
+			.overlay-area.slim.closed:not(.fixed).left .overlay-grip {
+				left: calc(100% + var(--space-2));
+			}
+
+			/* The 32px grip starts at the panel's left edge, which lies on the area's right edge once collapsed */
+			.overlay-area.slim.closed:not(.fixed).right .overlay-grip {
+				right: calc(32px + var(--space-2));
+			}
+
+			/* On top or bottom the grip is as tall as the panel that slid out */
+			.overlay-area.slim.closed:not(.fixed).top .overlay-grip {
+				translate: 0 calc(100% + var(--space-2));
+			}
+
+			.overlay-area.slim.closed:not(.fixed).bottom .overlay-grip {
+				translate: 0 calc(-100% - var(--space-2));
+			}
+
+			.overlay-area.slim .overlay-grip {
+				position: relative;
+				flex: none;
+			}
+
+			/* Keep the reserved space in sync with the rows, gaps and tray padding. */
+			@media (max-width: 600px) {
+				.screen-container {
+					--key-row-height: 44px;
+					--keys-dock-height: calc(3 * var(--key-row-height) + 46px);
+				}
+
+				@media (min-width: 480px) {
+					.screen-container {
+						--keys-dock-height: calc(2 * var(--key-row-height) + 40px);
+					}
+				}
+
+				/* In short windows the keys overlay the image to leave the full height available. */
+				@media (min-height: 481px) {
+					.screen-container:has(> .overlay-area.slim.bottom:not(.keys-off)) {
+						padding-bottom: var(--keys-dock-height);
+					}
+				}
+
+				.screen-container:has(> .overlay-area.slim.bottom:not(.keys-off)) > .notice-area {
+					bottom: calc(var(--keys-dock-height) + var(--space-2));
+				}
+
+				.overlay-area.slim.bottom,
+				.overlay-area.slim.bottom.fixed {
+					top: auto;
+					bottom: 0;
+					left: 0;
+					right: 0;
+					padding: var(--space-2);
+				}
+
+				.overlay-area.slim.bottom .overlay {
+					flex: 1;
+					left: 0;
+				}
+
+				.overlay-area.slim.bottom .overlay-buttons {
+					flex: 1;
+					flex-direction: column;
+					gap: 6px;
+				}
+
+				.overlay-area.slim.bottom .key-group {
+					display: grid;
+					grid-template-columns: repeat(4, minmax(0, 1fr));
+				}
+
+				.overlay-area.slim.bottom .key-shortcuts {
+					grid-template-columns: 1.56fr 1fr 0.86fr 1.5fr;
+				}
+
+				@media (min-width: 480px) {
+					.overlay-area.slim.bottom .overlay-buttons {
+						flex-direction: row;
+						gap: var(--space-3);
+					}
+
+					.overlay-area.slim.bottom .key-group {
+						flex: 1;
+						grid-template-columns: repeat(2, minmax(0, 1fr));
+						row-gap: 6px;
+					}
+
+					.overlay-area.slim.bottom .key-shortcuts {
+						flex: 1.25;
+					}
+				}
+
+				@media (min-width: 536px) {
+					.overlay-area.slim.bottom .key-modifiers {
+						grid-template-columns: repeat(3, minmax(0, 1fr));
+					}
+
+					.overlay-area.slim.bottom .key-modifiers > .touch-only {
+						grid-column: 1 / -1;
+					}
+				}
+
+				.overlay-area.slim.bottom .key {
+					min-width: 44px;
+					min-height: var(--key-row-height);
+					gap: 3px;
+					padding: 0 var(--space-1);
+					border-radius: var(--radius-md);
+					font-size: var(--font-size-sm);
+					text-align: center;
+					white-space: nowrap;
+				}
+
+				.overlay-area.slim.bottom .key[data-vkey$=":toggle"].pressed::after {
+					top: 3px;
+					right: 4px;
+					width: 9px;
+					height: 9px;
+					transform: none;
+				}
+
+				@media (max-width: 340px) and (min-height: 481px) {
+					.screen-container {
+						--keys-dock-height: calc(4 * var(--key-row-height) + 42px);
+					}
+
+					.overlay-area.slim.bottom .overlay-buttons {
+						gap: var(--space-1);
+						padding-block: 6px;
+					}
+
+					.overlay-area.slim.bottom .key-shortcuts {
+						grid-template-columns: repeat(2, minmax(0, 1fr));
+						column-gap: 6px;
+					}
+
+					.overlay-area.slim.bottom .key-shortcuts .key {
+						padding-inline: var(--space-2);
+					}
+				}
+
+				.overlay-area.slim.bottom .overlay-grip {
+					display: none;
+				}
+
+				/* No collapse on phones: a collapsed state saved elsewhere does not hide the keys */
+				.overlay-area.slim.bottom.closed .overlay {
+					translate: none;
+				}
+
+				.overlay-area.slim.bottom.closed .overlay-buttons {
+					visibility: visible;
+				}
+			}
+
+			/* Drop targets shown while dragging the panel */
+
+			.overlay-drop-area {
+				position: absolute;
+				border-radius: var(--radius-sm);
+				border: 1px dashed rgba(147, 197, 253, 0.6);
+				background-color: rgba(59, 130, 246, 0.12);
+			}
+
+			.overlay-area:not(.dragging) ~ .overlay-drop-area,
+			.overlay-area.left ~ .overlay-drop-area.left,
+			.overlay-area.right ~ .overlay-drop-area.right,
+			.overlay-area.top ~ .overlay-drop-area.top,
+			.overlay-area.bottom ~ .overlay-drop-area.bottom {
+				display: none;
+			}
+
+			.overlay-drop-area.left {
+				top: calc(50% - 200px);
+				left: 0;
+				width: 40px;
+				height: 400px;
+				max-height: 80%;
+			}
+
+			.overlay-drop-area.right {
+				top: calc(50% - 200px);
+				right: 0;
+				width: 40px;
+				height: 400px;
+				max-height: 80%;
+			}
+
+			.overlay-drop-area.top {
+				left: calc(50% - 200px);
+				top: 0;
+				width: 400px;
+				max-width: 80%;
+				height: 40px;
+			}
+
+			.overlay-drop-area.bottom {
+				left: calc(50% - 200px);
+				bottom: 0;
+				width: 400px;
+				max-width: 80%;
+				height: 40px;
+			}
+		</style>
+		<script type="module">import init from "/kvm/viewer.js"; init();</script>
+	</head>
+	<body>
+		<!-- Icon set: Lucide shapes, 24px grid, drawn with currentColor (see .icon in the main styles) -->
+		<svg class="icon-sprite" aria-hidden="true">
+			<symbol id="i-maximize" viewBox="0 0 24 24"><path d="M8 3H5a2 2 0 0 0-2 2v3"/><path d="M21 8V5a2 2 0 0 0-2-2h-3"/><path d="M3 16v3a2 2 0 0 0 2 2h3"/><path d="M16 21h3a2 2 0 0 0 2-2v-3"/></symbol>
+			<symbol id="i-chevron-down" viewBox="0 0 24 24"><path d="m6 9 6 6 6-6"/></symbol>
+			<symbol id="i-chevron-right" viewBox="0 0 24 24"><path d="m9 18 6-6-6-6"/></symbol>
+			<symbol id="i-unplug" viewBox="0 0 24 24"><path d="m19 5 3-3"/><path d="m2 22 3-3"/><path d="M6.3 20.3a2.4 2.4 0 0 0 3.4 0L12 18l-6-6-2.3 2.3a2.4 2.4 0 0 0 0 3.4Z"/><path d="M7.5 13.5 10 11"/><path d="M10.5 16.5 13 14"/><path d="m12 6 6 6 2.3-2.3a2.4 2.4 0 0 0 0-3.4l-2.6-2.6a2.4 2.4 0 0 0-3.4 0Z"/></symbol>
+			<symbol id="i-more" viewBox="0 0 24 24"><circle cx="12" cy="12" r="1"/><circle cx="19" cy="12" r="1"/><circle cx="5" cy="12" r="1"/></symbol>
+			<symbol id="i-usb" viewBox="0 0 24 24"><circle cx="10" cy="7" r="1"/><circle cx="4" cy="20" r="1"/><path d="M4.7 19.3 19 5"/><path d="m21 3-3 1 2 2Z"/><path d="M9.26 7.68 5 12l2 5"/><path d="m10 14 5 2 3.5-3.5"/><path d="m18 12 1-1 1 1-1 1Z"/></symbol>
+			<symbol id="i-alert" viewBox="0 0 24 24"><path d="m21.73 18-8-14a2 2 0 0 0-3.48 0l-8 14A2 2 0 0 0 4 21h16a2 2 0 0 0 1.73-3"/><path d="M12 9v4"/><path d="M12 17h.01"/></symbol>
+			<symbol id="i-video-off" viewBox="0 0 24 24"><path d="M10.66 6H14a2 2 0 0 1 2 2v2.5l5.248-3.062A.5.5 0 0 1 22 7.87v8.196"/><path d="M16 16a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h2"/><path d="m2 2 20 20"/></symbol>
+			<symbol id="i-mouse" viewBox="0 0 24 24"><rect x="5" y="2" width="14" height="20" rx="7"/><path d="M12 6v4"/></symbol>
+			<symbol id="i-keyboard" viewBox="0 0 24 24"><path d="M10 8h.01"/><path d="M12 12h.01"/><path d="M14 8h.01"/><path d="M16 12h.01"/><path d="M18 8h.01"/><path d="M6 8h.01"/><path d="M7 16h10"/><path d="M8 12h.01"/><rect width="20" height="16" x="2" y="4" rx="2"/></symbol>
+			<symbol id="i-settings" viewBox="0 0 24 24"><path d="M12.22 2h-.44a2 2 0 0 0-2 2v.18a2 2 0 0 1-1 1.73l-.43.25a2 2 0 0 1-2 0l-.15-.08a2 2 0 0 0-2.73.73l-.22.38a2 2 0 0 0 .73 2.73l.15.1a2 2 0 0 1 1 1.72v.51a2 2 0 0 1-1 1.74l-.15.09a2 2 0 0 0-.73 2.73l.22.38a2 2 0 0 0 2.73.73l.15-.08a2 2 0 0 1 2 0l.43.25a2 2 0 0 1 1 1.73V20a2 2 0 0 0 2 2h.44a2 2 0 0 0 2-2v-.18a2 2 0 0 1 1-1.73l.43-.25a2 2 0 0 1 2 0l.15.08a2 2 0 0 0 2.73-.73l.22-.39a2 2 0 0 0-.73-2.73l-.15-.08a2 2 0 0 1-1-1.74v-.5a2 2 0 0 1 1-1.74l.15-.09a2 2 0 0 0 .73-2.73l-.22-.38a2 2 0 0 0-2.73-.73l-.15.08a2 2 0 0 1-2 0l-.43-.25a2 2 0 0 1-1-1.73V4a2 2 0 0 0-2-2z"/><circle cx="12" cy="12" r="3"/></symbol>
+			<symbol id="i-monitor" viewBox="0 0 24 24"><rect width="20" height="14" x="2" y="3" rx="2"/><path d="M8 21h8"/><path d="M12 17v4"/></symbol>
+			<symbol id="i-bot" viewBox="0 0 24 24"><path d="M12 8V4H8"/><rect width="16" height="12" x="4" y="8" rx="2"/><path d="M2 14h2"/><path d="M20 14h2"/><path d="M15 13v2"/><path d="M9 13v2"/></symbol>
+			<symbol id="i-chevron-up" viewBox="0 0 24 24"><path d="m18 15-6-6-6 6"/></symbol>
+			<symbol id="i-wifi" viewBox="0 0 24 24"><path d="M12 20h.01"/><path d="M2 8.82a15 15 0 0 1 20 0"/><path d="M5 12.859a10 10 0 0 1 14 0"/><path d="M8.5 16.429a5 5 0 0 1 7 0"/></symbol>
+			<symbol id="i-lock" viewBox="0 0 24 24"><rect width="18" height="11" x="3" y="11" rx="2" ry="2"/><path d="M7 11V7a5 5 0 0 1 10 0v4"/></symbol>
+			<symbol id="i-logout" viewBox="0 0 24 24"><path d="M10 17H4V7h6m4 0 5 5-5 5m-6-5h11"/></symbol>
+			<symbol id="i-retry" viewBox="0 0 24 24"><path d="M21 12a9 9 0 1 1-9-9c2.52 0 4.93 1 6.74 2.74L21 8"/><path d="M21 3v5h-5"/></symbol>
+			<symbol id="i-clipboard" viewBox="0 0 24 24"><rect x="8" y="3" width="8" height="4" rx="1"/><path d="M16 5h3v16H5V5h3m1 7h6m-6 4h6"/></symbol>
+			<symbol id="i-activity" viewBox="0 0 24 24"><path d="M3 12h4l3-7 4 14 3-7h4"/></symbol>
+			<symbol id="i-sliders" viewBox="0 0 24 24"><path d="M4 6h5m4 0h7M4 12h10m4 0h2M4 18h2m4 0h10M9 4v4m9 2v4M6 16v4"/></symbol>
+			<symbol id="i-close" viewBox="0 0 24 24"><path d="m6 6 12 12M18 6 6 18"/></symbol>
+		</svg>
+		<header class="top">
+			<div id="tool-panel" class="toolbar-container">
+				<h1 class="device-name"><span class="device-mark"><svg class="icon" aria-hidden="true"><use href="#i-monitor"/></svg></span>UsbKVM</h1>
+				<nav class="toolbar" aria-label="Remote console controls">
+					<div class="toolbar-group">
+						<button id="pasteButton" type="button" class="btn toolbar-action" aria-label="Paste text" title="Paste text" aria-expanded="false" aria-controls="pasteButton-menu"><svg class="icon" aria-hidden="true"><use href="#i-clipboard"/></svg><span>Paste text</span></button>
+						<div class="drop" id="pasteButton-menu">
+							<h2>Paste text</h2>
+							<div class="form-grid">
+								<textarea id="type-text" aria-label="Text to type" class="form-full" rows="3" placeholder="Text to type on the remote computer"></textarea>
+								<button id="type-text-send" type="button" class="btn btn-primary btn-block form-full">
+									Send text
+								</button>
+								<div class="form-hint form-full layout-hint">Select a remote layout to enable sending.</div>
+								<div id="pasteHint" class="form-hint form-full"></div>
+							</div>
+						</div>
+					</div>
+					<button id="keysButton" type="button" class="btn toolbar-action" aria-label="Virtual keyboard" title="Virtual keyboard" aria-controls="key-panel-area" aria-pressed="false"><svg class="icon" aria-hidden="true"><use href="#i-keyboard"/></svg><span>Keyboard</span></button>
+					<div class="toolbar-group">
+						<button id="agentsButton" type="button" class="btn toolbar-action" aria-label="AI agents" title="AI agents" aria-expanded="false" aria-controls="agentsButton-menu"><svg class="icon" aria-hidden="true"><use href="#i-bot"/></svg><span>Agents</span></button>
+						<div class="drop" id="agentsButton-menu">
+							<h2>AI agents</h2>
+							<div class="form-grid">
+							<span class="form-label">Status</span>
+							<div class="form-value"><span id="agentStatus" class="badge">Idle</span></div>
+							<label class="toggle form-full">
+								<input id="pauseAgentsCheckbox" type="checkbox" autocomplete="off" />
+								<span class="switch" aria-hidden="true"></span>
+								<span class="toggle-label">Pause agents</span>
+							</label>
+							<div class="form-hint form-full">While paused, agents can look at the screen but cannot type or click.</div>
+							</div>
+						</div>
+					</div>
+					<div class="toolbar-group">
+						<button id="statsButton" type="button" class="btn toolbar-action" aria-label="Connection stats" title="Connection stats" aria-expanded="false" aria-controls="statsButton-menu"><svg class="icon" aria-hidden="true"><use href="#i-activity"/></svg><span>Stats</span></button>
+						<div class="drop" id="statsButton-menu">
+							<h2>Connection stats</h2>
+							<div class="form-grid">
+							<span class="form-label">Resolution</span>
+							<span id="screenResolution">No signal</span>
+							<span class="form-label form-label-top">Video stream</span>
+							<div class="form-value form-value-stack">
+								<span id="videoCodecStatus" class="badge badge-strong">Waiting</span>
+								<div id="videoStatsDetail" class="form-warning-detail"></div>
+								<div id="videoCodecWarning" class="form-warning hidden">
+									<svg class="icon" aria-hidden="true"><use href="#i-alert"/></svg><div><div>H.264 unavailable</div><div id="videoCodecWarningText" class="form-warning-detail"></div></div>
+								</div>
+							</div>
+							</div>
+						</div>
+					</div>
+					<span class="toolbar-spacer" aria-hidden="true"></span>
+					<button id="settingsButton" type="button" class="btn toolbar-action" aria-label="Settings" title="Settings" aria-haspopup="dialog" aria-controls="settingsDrawer"><svg class="icon" aria-hidden="true"><use href="#i-settings"/></svg><span>Settings</span></button>
+					<button id="fullscreen-toggle" type="button" class="btn toolbar-action" aria-label="Full screen" title="Full screen"><svg class="icon" aria-hidden="true"><use href="#i-maximize"/></svg><span>Full screen</span></button>
+					<div class="toolbar-group">
+						<button id="consoleMenuButton" type="button" class="btn toolbar-action" aria-label="More options" title="More options" aria-expanded="false" aria-controls="consoleMenu"><svg class="icon" aria-hidden="true"><use href="#i-more"/></svg></button>
+						<div id="consoleMenu" class="drop toolbar-menu">
+							<button id="hideToolbarButton" type="button" class="btn btn-ghost"><svg class="icon" aria-hidden="true"><use href="#i-chevron-up"/></svg>Hide toolbar</button>
+							<button id="logoutButton" type="button" class="btn btn-ghost hidden"><svg class="icon" aria-hidden="true"><use href="#i-logout"/></svg>Log out</button>
+						</div>
+					</div>
+				</nav>
+			</div>
+			<button id="toolbarHandle" type="button" class="toolbar-handle" title="Show toolbar" aria-label="Show toolbar"><span class="toolbar-handle-tab"><svg class="icon" aria-hidden="true"><use href="#i-chevron-down"/></svg></span></button>
+		</header>
+		<main>
+			<div id="screen-frame" class="screen-container">
+				<canvas id="screen-canvas" class="screen" aria-label="Remote screen" tabindex="-1" width="1920" height="1080"></canvas>
+				<div id="key-panel-area" class="overlay-area squares left">
+					<div id="key-panel" class="overlay">
+						<div class="overlay-buttons">
+							<div class="key-group key-modifiers" role="group" aria-label="Modifiers">
+								<span class="key-group-label" aria-hidden="true">Modifiers</span>
+								<button type="button" class="key" data-vkey="ControlLeft:toggle" aria-pressed="false" title="Hold or release the left Control key">Ctrl</button>
+								<button type="button" class="key" data-vkey="AltLeft:toggle" aria-pressed="false" title="Hold or release the left Alt key">Alt</button>
+								<button type="button" class="key" data-vkey="MetaLeft:toggle" aria-pressed="false" title="Hold or release the left Meta (Windows) key">Meta</button>
+								<button id="softKeyboardButton" type="button" class="key touch-only" title="Show or hide the phone keyboard (or tap the screen with three fingers)" aria-label="Type text on the remote computer">Type text</button>
+							</div>
+							<div class="key-group" role="group" aria-label="Keys">
+								<span class="key-group-label" aria-hidden="true">Keys</span>
+								<button type="button" class="key" data-vkey="Escape" title="Press the Escape key">Esc</button>
+								<button type="button" class="key" data-vkey="MetaLeft" title="Press the Windows key">Win</button>
+								<button id="caps-lock" type="button" class="key key-lock" data-vkey="CapsLock" aria-label="Caps Lock" aria-pressed="false" title="Press the Caps Lock key">Caps</button>
+								<button id="num-lock" type="button" class="key key-lock" data-vkey="NumLock" aria-label="Num Lock" aria-pressed="false" title="Press the Num Lock key">Num</button>
+							</div>
+							<div class="key-group key-shortcuts" role="group" aria-label="Shortcuts">
+								<span class="key-group-label" aria-hidden="true">Shortcuts</span>
+								<button type="button" class="key" data-vkey="ControlLeft+AltLeft+Delete" title="Send Control+Alt+Delete">Ctrl+Alt+Del</button>
+								<button type="button" class="key" data-vkey="AltLeft+Tab" title="Switch windows (Alt+Tab)">Alt+Tab</button>
+								<button type="button" class="key" data-vkey="MetaLeft+KeyL" title="Lock Windows (Win+L)">Win+L</button>
+								<button type="button" class="key" data-vkey="PrintScreen" title="Press the Print Screen key">Print Screen</button>
+							</div>
+						</div>
+						<button id="key-panel-grip" type="button" class="overlay-grip" draggable="true" title="Collapse or expand, drag to move" aria-label="Collapse or expand the keys panel"><svg class="icon"><use href="#i-chevron-right"/></svg></button>
+					</div>
+				</div>
+				<div class="overlay-drop-area left"></div>
+				<div class="overlay-drop-area right"></div>
+				<div class="overlay-drop-area top"></div>
+				<div class="overlay-drop-area bottom"></div>
+				<div id="noticeArea" class="notice-area" role="status" aria-live="polite"></div>
+				<span class="badge video-reconnecting" role="status">Reconnecting video</span>
+				<div class="blocking-overlay">
+					<div class="status-card no-signal-status" role="status">
+						<span class="status-icon status-icon-warning" aria-hidden="true"><svg class="icon"><use href="#i-video-off"/></svg></span>
+						<div class="status-title">Video stream unavailable</div>
+						<div id="noSignalCause" class="status-text">The screen stream is not available.</div>
+						<button id="retryVideoButton" type="button" class="btn btn-primary">
+							<svg class="icon"><use href="#i-retry"/></svg>Retry
+						</button>
+					</div>
+					<div class="status-card usb-detached-status" role="status">
+						<span class="status-icon status-icon-danger" aria-hidden="true"><svg class="icon"><use href="#i-usb"/></svg></span>
+						<div class="status-title">USB is disconnected</div>
+						<div class="status-text">Keyboard and mouse input is paused</div>
+						<button id="usb-attach" type="button" class="btn btn-primary">
+							Reconnect USB
+						</button>
+					</div>
+				</div>
+			</div>
+		</main>
+		<dialog id="settingsDrawer" class="settings-drawer" aria-labelledby="settingsTitle">
+			<div class="settings-header">
+				<h2 id="settingsTitle"><svg class="icon" aria-hidden="true"><use href="#i-settings"/></svg>Settings</h2>
+				<form method="dialog"><button class="btn btn-ghost btn-icon" aria-label="Close settings" autofocus><svg class="icon" aria-hidden="true"><use href="#i-close"/></svg></button></form>
+			</div>
+			<div class="settings-body">
+				<nav class="settings-nav" aria-label="Settings sections">
+					<button type="button" class="btn btn-ghost" data-settings-section="general" aria-controls="settings-general" aria-current="true"><svg class="icon" aria-hidden="true"><use href="#i-sliders"/></svg>General</button>
+					<button type="button" class="btn btn-ghost" data-settings-section="mouse" aria-controls="settings-mouse"><svg class="icon" aria-hidden="true"><use href="#i-mouse"/></svg>Mouse</button>
+					<button type="button" class="btn btn-ghost" data-settings-section="keyboard" aria-controls="settings-keyboard"><svg class="icon" aria-hidden="true"><use href="#i-keyboard"/></svg>Keyboard</button>
+					<button type="button" class="btn btn-ghost" data-settings-section="video" aria-controls="settings-video"><svg class="icon" aria-hidden="true"><use href="#i-monitor"/></svg>Video</button>
+					<button type="button" class="btn btn-ghost" data-settings-section="network" aria-controls="settings-network"><svg class="icon" aria-hidden="true"><use href="#i-wifi"/></svg>Network</button>
+					<button type="button" class="btn btn-ghost" data-settings-section="access" aria-controls="settings-access"><svg class="icon" aria-hidden="true"><use href="#i-lock"/></svg>Access</button>
+					<button type="button" class="btn btn-ghost" data-settings-section="advanced" aria-controls="settings-advanced"><svg class="icon" aria-hidden="true"><use href="#i-usb"/></svg>Advanced</button>
+				</nav>
+				<div id="settingsContent" class="settings-content">
+					<section id="settings-general" class="settings-section">
+						<h3>Appearance</h3>
+						<div class="form-grid">
+							<label for="theme-select">Color theme</label>
+							<select id="theme-select" autocomplete="off">
+								<option value="system">System default</option>
+								<option value="light">Light</option>
+								<option value="dark">Dark</option>
+							</select>
+						</div>
+						<h3>Inactivity</h3>
+						<div class="form-grid">
+							<label for="idle-lock-select">Lock after</label>
+							<select id="idle-lock-select" autocomplete="off">
+								<option value="300">5 minutes</option>
+								<option value="900" selected>15 minutes</option>
+								<option value="1800">30 minutes</option>
+								<option value="3600">1 hour</option>
+								<option value="0">Never</option>
+							</select>
+							<div class="form-hint form-full">With no input on this page for that long, the video stops until you resume. With a password set, it asks for it again.</div>
+						</div>
+					</section>
+					<section id="settings-mouse" class="settings-section hidden">
+						<h3>Pointer input</h3>
+						<div class="form-grid">
+							<label class="toggle form-full" title="Send mouse input to the remote computer">
+								<input id="send-pointer" type="checkbox" autocomplete="off" checked />
+								<span class="switch" aria-hidden="true"></span>
+								<span class="toggle-label">Send mouse input</span>
+							</label>
+							<label for="pointer-mode">Device type</label>
+							<select id="pointer-mode" autocomplete="off">
+								<option value="BootMouse">Relative mouse</option>
+								<option value="AbsoluteMouse" selected>Absolute mouse</option>
+							</select>
+							<div class="form-hint form-full">Switching re-plugs the USB device, display included.</div>
+							<label class="toggle form-full" title="Send the cursor position only while a button is held">
+								<input id="pointer-on-press" type="checkbox" autocomplete="off" />
+								<span class="switch" aria-hidden="true"></span>
+								<span class="toggle-label">Move only when interacting</span>
+							</label>
+							<label class="toggle form-full" title="Show the local cursor over the remote one">
+								<input id="local-cursor" type="checkbox" autocomplete="off" checked />
+								<span class="switch" aria-hidden="true"></span>
+								<span class="toggle-label">Show local cursor</span>
+							</label>
+						</div>
+					</section>
+					<section id="settings-keyboard" class="settings-section hidden">
+						<h3>Keyboard input</h3>
+						<div class="form-grid">
+							<label class="toggle form-full" title="Send keyboard input to the remote computer">
+								<input id="send-keyboard" type="checkbox" autocomplete="off" checked />
+								<span class="switch" aria-hidden="true"></span>
+								<span class="toggle-label">Send keyboard input</span>
+							</label>
+							<label for="layout-select">Remote layout</label>
+							<select id="layout-select" autocomplete="off">
+								<option value="" selected>Select a layout</option>
+							</select>
+							<div class="form-section form-full">Keys panel</div>
+							<label class="toggle form-full" title="Show the panel of special keys over the screen">
+								<input id="key-panel-visible" type="checkbox" autocomplete="off" />
+								<span class="switch" aria-hidden="true"></span>
+								<span class="toggle-label">Show keys panel</span>
+							</label>
+							<label for="key-panel-style">Style</label>
+							<select id="key-panel-style" autocomplete="off">
+								<option value="squares" selected>Squares</option>
+								<option value="slim">Slim</option>
+							</select>
+							<label for="key-panel-side">Position</label>
+							<select id="key-panel-side" autocomplete="off">
+								<option value="left">Left</option>
+								<option value="top">Top</option>
+								<option value="right">Right</option>
+								<option value="bottom">Bottom</option>
+							</select>
+						</div>
+					</section>
+					<section id="settings-video" class="settings-section hidden">
+						<h3>Video stream</h3>
+						<div class="form-grid">
+							<label class="toggle form-full" title="Fit the remote screen inside the window">
+								<input id="fit-to-window" type="checkbox" autocomplete="off" checked />
+								<span class="switch" aria-hidden="true"></span>
+								<span class="toggle-label">Fit screen to window</span>
+							</label>
+							<label for="videoCodecSelect">Codec</label>
+							<select id="videoCodecSelect" autocomplete="off" title="H.264 needs the Pi's hardware encoder and a browser with WebRTC and H.264; otherwise the JPEG stream is used">
+								<option value="auto" selected>Auto (H.264 if available)</option>
+								<option value="h264">H.264</option>
+								<option value="jpeg">JPEG</option>
+							</select>
+							<label for="jpeg-chroma">Subsampling</label>
+							<select id="jpeg-chroma" autocomplete="off">
+								<option value="444">4:4:4 (best quality)</option>
+								<option value="440">4:4:0</option>
+								<option value="422">4:2:2</option>
+								<option value="420" selected>4:2:0 (best performance)</option>
+								<option value="Gray">Grayscale</option>
+							</select>
+							<label for="jpeg-quality">JPEG quality</label>
+							<div class="range-field">
+								<input id="jpeg-quality-range" type="range" min="1" max="100" step="1" value="80" aria-label="JPEG quality" />
+								<input id="jpeg-quality" class="number-input" type="number" autocomplete="off" min="1" max="100" step="1" value="80" />
+								<span class="number-suffix" aria-hidden="true">%</span>
+						</div>
+					</section>
+					<section id="settings-network" class="settings-section hidden">
+						<h3>Wi-Fi networks</h3>
+						<div class="form-grid">
+							<div id="wifiForm" class="form-grid form-full hidden">
+									<ul id="wifiList" class="item-list form-full" aria-label="Saved Wi-Fi networks"></ul>
+									<label for="wifiSsidInput">Network name</label>
+									<input id="wifiSsidInput" type="text" autocomplete="off" spellcheck="false" maxlength="32" list="wifiNearby" placeholder="Pick or type a name" />
+									<datalist id="wifiNearby"></datalist>
+									<label for="wifiPasswordInput">Password</label>
+									<input id="wifiPasswordInput" type="password" autocomplete="new-password" maxlength="64" placeholder="Empty for an open network" />
+									<button id="wifiAddButton" type="button" class="btn btn-secondary btn-block form-full">Add network</button>
+									<div class="form-hint form-full">The Pi joins a saved network when it is in range and not connected to another one.</div>
+							</div>
+							<div id="wifiUnavailable" class="form-hint form-full">Start the server with --nmcli to manage Wi-Fi networks.</div>
+						</div>
+					</section>
+					<section id="settings-access" class="settings-section hidden">
+						<h3>Password</h3>
+						<div class="form-grid">
+							<div id="passwordForm" class="form-grid form-full hidden">
+									<span class="form-label">Status</span>
+									<div class="form-value"><span id="passwordStatus" class="badge">Off</span></div>
+									<label for="passwordInput">New password</label>
+									<input id="passwordInput" type="password" autocomplete="new-password" maxlength="128" />
+									<label for="passwordConfirmInput">Repeat password</label>
+									<input id="passwordConfirmInput" type="password" autocomplete="new-password" maxlength="128" />
+									<button id="setPasswordButton" type="button" class="btn btn-secondary btn-block form-full">Set password</button>
+									<button id="removePasswordButton" type="button" class="btn btn-ghost btn-danger btn-block form-full hidden">Remove password</button>
+									<div class="form-hint form-full">Other browsers show a lock screen until it is entered. Agents need it too: USBKVM_PASSWORD for the MCP server. Forgot it? Delete /var/lib/usbkvm/password on the Pi.</div>
+							</div>
+							<div id="passwordUnavailable" class="form-hint form-full">Start the server with --password-file to set a password.</div>
+						</div>
+					</section>
+					<section id="settings-advanced" class="settings-section hidden">
+						<h3>USB device</h3>
+						<div class="form-grid">
+							<div id="usbReplugControls" class="form-grid form-full hidden">
+								<p class="form-hint form-full">Disconnects the remote display, keyboard and mouse until you reconnect.</p>
+								<button id="usb-detach" type="button" class="btn btn-secondary btn-danger btn-block form-full" aria-label="Disconnect USB">
+									<svg class="icon" aria-hidden="true"><use href="#i-unplug"/></svg><span class="usb-on-label">Disconnect USB</span><span class="usb-off-label">USB disconnected</span>
+								</button>
+							</div>
+							<div id="usbReplugUnavailable" class="form-hint form-full">Start the server with --allow-replug to disconnect USB or switch the mouse type.</div>
+						</div>
+					</section>
+				</div>
+			</div>
+		</dialog>
+		<div id="lockScreen" class="lock-screen hidden">
+			<form id="lockForm" class="status-card lock-card" aria-labelledby="lockTitle">
+				<span class="status-icon status-icon-accent" aria-hidden="true"><svg class="icon"><use href="#i-lock"/></svg></span>
+				<h1 id="lockTitle" class="status-title">UsbKVM is locked</h1>
+				<div id="lockText" class="status-text">Enter the password to use the remote computer</div>
+				<input id="lockPasswordInput" type="password" autocomplete="current-password" maxlength="128" aria-label="Password" placeholder="Password" />
+				<div id="lockError" class="lock-error" role="alert"></div>
+				<button id="unlockButton" type="submit" class="btn btn-primary">Unlock</button>
+			</form>
+		</div>
+		<div id="setupScreen" class="setup-screen hidden">
+			<div class="setup-card">
+				<span class="status-icon status-icon-accent" aria-hidden="true"><svg class="icon"><use href="#i-wifi"/></svg></span>
+				<h1 class="status-title">Connect UsbKVM to Wi-Fi</h1>
+				<div class="status-text">Pick the network it should join. This setup network stays on while the Pi tries it.</div>
+				<div id="setupResult" class="setup-result hidden" role="status" aria-live="polite"></div>
+				<div id="setupPicker" class="setup-picker">
+				<div class="setup-list-head">
+					<span class="setup-list-title">Networks in range</span>
+					<button id="setupScanButton" type="button" class="btn btn-ghost"><svg class="icon" aria-hidden="true"><use href="#i-retry"/></svg>Scan</button>
+				</div>
+				<ul id="setupNetworks" class="setup-networks" aria-label="Wi-Fi networks in range"></ul>
+				<button id="setupOtherButton" type="button" class="btn btn-ghost btn-block">Other network</button>
+				<form id="setupForm" class="setup-form hidden">
+					<label id="setupSsidLabel" for="setupSsidInput">Network name</label>
+					<input id="setupSsidInput" type="text" autocomplete="off" autocapitalize="off" spellcheck="false" maxlength="32" />
+					<label id="setupPasswordLabel" for="setupPasswordInput">Password</label>
+					<input id="setupPasswordInput" type="password" autocomplete="off" maxlength="64" />
+					<button id="setupConnectButton" type="submit" class="btn btn-primary">Connect</button>
+				</form>
+				</div>
+			</div>
+		</div>
+	</body>
+</html>

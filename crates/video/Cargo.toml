@@ -1,0 +1,14 @@
+[package]
+name = "video"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+description = "UsbKVM frame publisher, frame store, JPEG (static libturbojpeg) and V4L2 M2M encoders, rect and H.264 stream hubs"
+links = "turbojpeg"
+
+[dependencies]
+log = "0.4"
+
+[target.'cfg(target_os = "linux")'.dependencies]
+libc = "0.2"

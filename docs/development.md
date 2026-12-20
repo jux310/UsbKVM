@@ -1,0 +1,46 @@
+# Development
+
+## Build
+
+With Docker (BuildKit), for arm64 Linux:
+
+```shell
+cargo xtask build-pi
+```
+
+This builds the web UI, then the `usbkvm` binary with the release profile for the Cortex-A53, and writes `target/pi/usbkvm`.
+
+For development (Rust 1.89 or later, plus Chrome for the contrast check):
+
+```shell
+rustup target add wasm32-unknown-unknown
+cargo install wasm-bindgen-cli --version 0.2.130 --locked   # the version of the wasm-bindgen crate in Cargo.lock
+cargo xtask web                          # target/web (the web UI as WebAssembly), embedded at compile time
+cargo test --workspace                   # daemon, API types and the web UI's logic (keys, layouts, input queues)
+cargo fmt --all --check && cargo clippy --workspace --all-targets   # formatting and lints
+cargo xtask contrast                     # contrast and layout in light and dark in headless Chrome (CHROME=/path if needed)
+cargo xtask contrast --screenshots DIR   # also save desktop, phone and settings PNGs
+```
+
+The USB gadget needs Linux, but `usbkvm --replay <recording> -l 127.0.0.1:8080` runs the whole server (decoder, encoders, HTTP, web UI and APIs) on any OS from a DisplayLink stream recorded on the device with `USBKVM_DL_RECORD=/path/file`. The Linux-only tests run in Docker, after `cargo xtask web` (the daemon embeds `target/web`):
+
+```shell
+docker run --rm --platform linux/arm64 -v "$PWD":/w -w /w -e CARGO_TARGET_DIR=/tmp/target rust:1-bookworm \
+  sh -c 'apt-get update -qq && apt-get install -y -qq libturbojpeg0-dev && cargo test --workspace --locked'
+```
+
+## Install and deploy
+
+- New Raspberry Pi: write Raspberry Pi OS Lite 64-bit with cloud-init (Trixie or later) to the SD card, set `PI_USER`, `PI_PASSWORD` and `SSH_PUBKEY_FILE`, then `cargo xtask prepare-sd BOOTFS_DIR target/pi/usbkvm` sets up the user, SSH, the Wi-Fi country, the USB device mode, the unused parts off (Bluetooth, analog audio, camera and display probing, the 5 s at 1 GHz after every CPU burst) and the service for the first boot (and deletes those settings from the boot partition afterwards). No Wi-Fi network is saved: the Pi starts its setup access point (`UsbKVM`) and the web UI adds one.
+- Any Debian-based system: see [systemd](../systemd), which also lists the stream options.
+- Updates: `cargo xtask deploy [HOST]` builds `target/pi/usbkvm` from the checkout (as `cargo xtask build-pi`; `USBKVM_BIN=FILE` installs that file instead), copies it and the service units to the Pi, updates `config.txt` for the next boot and runs the new binary's self-test. It tries to restart in place first. If it needs to restart the service, it waits until at least five minutes after the last recorded USB re-plug or Pi boot (`FORCE=1` overrides that wait). `cargo xtask deploy --no-restart` stages the build for the next service start. `cargo xtask deploy --rollback` restores the saved binary, unit and web UI.
+- Web UI: the unit serves it from `/usr/share/usbkvm/www` (`--web-dir`). A binary deploy uploads `target/web` there and the service switches it in when it starts. For a web-only change, `cargo xtask deploy --web` builds and publishes the UI without restarting the daemon or re-plugging USB. The running daemon must serve that directory and use the same API types (`cargo xtask api-hash`, shown by `usbkvm --version`), and any pending binary deploy must finish first. Open pages pick up the UI on reload.
+- With a password set, export `USBKVM_PASSWORD` for the deploy checks (it goes to the Pi over ssh's input, not on a command line).
+
+## Working on the Pi
+
+The Pi stays plugged into the Windows laptop, so a mistake reaches the host:
+
+- Change the running service only with `cargo xtask deploy` (it keeps 5 minutes between USB re-plugs), and do not write to `/sys/kernel/config/usb_gadget`, `/sys/class/udc` or call `/kvm/usb/*` by hand. If the daemon stops reading USB, Windows' DisplayLink driver can freeze the laptop.
+- Keep memory low: the daemon settles around 30-40 MB (about 60 MB at peak with several viewers), and the USB reads need 2 MB blocks of contiguous kernel memory (`vm.min_free_kbytes` keeps 32 MB free). Run heavy tests with `nice -n 19` under `flock /tmp/pi-bench.lock`, keep them short, and remember `/tmp` is RAM.
+- Test a new build next to the live service with `usbkvm --replay <recording> -l 127.0.0.1:18080` (other ports): it never touches the USB gadget. `/var/tmp/dl-scroll-40m.bin` on the Pi is a Windows scroll recording.

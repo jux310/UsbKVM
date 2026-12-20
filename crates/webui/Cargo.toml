@@ -1,0 +1,86 @@
+[package]
+name = "webui"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+description = "The UsbKVM web UI, compiled to WebAssembly (cargo xtask web) and embedded by the daemon."
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[features]
+# window.usbkvmContrast(), for the contrast check of cargo xtask contrast (not in the shipped UI).
+contrast-probe = []
+
+[dependencies]
+futures-channel = { version = "0.3", default-features = false, features = ["alloc"] }
+js-sys = "0.3"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+usbkvm-api.workspace = true
+wasm-bindgen = "=0.2.130"
+wasm-bindgen-futures = "0.4"
+web-sys = { version = "0.3", features = [
+    "AbortController",
+    "AbortSignal",
+    "AddEventListenerOptions",
+    "Blob",
+    "BlobPropertyBag",
+    "CanvasRenderingContext2d",
+    "ClipboardEvent",
+    "CssStyleDeclaration",
+    "DataTransfer",
+    "Document",
+    "DomRect",
+    "DomStringMap",
+    "DomTokenList",
+    "DragEvent",
+    "Element",
+    "console",
+    "Event",
+    "EventTarget",
+    "FocusEvent",
+    "Headers",
+    "History",
+    "HtmlButtonElement",
+    "HtmlCanvasElement",
+    "HtmlCollection",
+    "HtmlDialogElement",
+    "HtmlDivElement",
+    "HtmlElement",
+    "HtmlInputElement",
+    "HtmlOptionElement",
+    "HtmlOptionsCollection",
+    "HtmlSelectElement",
+    "HtmlSpanElement",
+    "HtmlTextAreaElement",
+    "HtmlUListElement",
+    "ImageBitmap",
+    "InputEvent",
+    "KeyboardEvent",
+    "Location",
+    "MediaQueryList",
+    "MouseEvent",
+    "Navigator",
+    "Node",
+    "NodeList",
+    "Performance",
+    "PointerEvent",
+    "ReadableStream",
+    "ReadableStreamDefaultReader",
+    "Request",
+    "RequestCache",
+    "RequestInit",
+    "Response",
+    "Storage",
+    "Touch",
+    "TouchEvent",
+    "TouchList",
+    "UrlSearchParams",
+    "WheelEvent",
+    "Window",
+] }
+
+[dev-dependencies]
+futures = { version = "0.3", default-features = false, features = ["executor"] }

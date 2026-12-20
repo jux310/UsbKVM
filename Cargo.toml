@@ -1,0 +1,30 @@
+[workspace]
+resolver = "2"
+members = ["crates/*", "xtask"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.89"
+publish = false
+
+# The crates of this repository, for `name.workspace = true` in the others.
+[workspace.dependencies]
+displaylink = { path = "crates/displaylink" }
+dldecode = { path = "crates/dldecode" }
+usbg = { path = "crates/usbg" }
+usbkvm-api = { path = "crates/usbkvm-api" }
+video = { path = "crates/video" }
+webui = { path = "crates/webui" }
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+
+# The web UI's WebAssembly (cargo xtask web): optimized for size, since every page load
+# downloads it.
+[profile.wasm]
+inherits = "release"
+opt-level = "z"

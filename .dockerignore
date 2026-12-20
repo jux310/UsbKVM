@@ -1,0 +1,3 @@
+# Build context of `cargo xtask build-pi`: sources only.
+**/target
+.git

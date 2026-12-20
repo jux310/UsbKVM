@@ -1,0 +1,74 @@
+[Unit]
+Description=UsbKVM daemon
+After=sys-kernel-config.mount
+Requires=sys-kernel-config.mount
+# Keep restarting after crashes; a stopped daemon is a KVM nobody can reach.
+StartLimitIntervalSec=0
+
+[Service]
+Type=simple
+# Plain HTTP only: a self-signed certificate makes every browser warn, and no certificate
+# can be trusted on a fresh install without a domain. H.264 still plays: it comes over
+# WebRTC, which plain HTTP pages may use.
+ExecStart=/usr/bin/usbkvm --attach -l [::]:80 --keyboard-layout kbdusx --password-file /var/lib/usbkvm/password --nmcli /usr/bin/nmcli --setup-ap UsbKVM --web-dir /usr/share/usbkvm/www
+# /var/lib/usbkvm keeps the web UI's password (none until one is set from the web UI).
+StateDirectory=usbkvm
+# The web UI comes from /usr/share/usbkvm/www (cargo xtask deploy): a binary deploy leaves its
+# web UI as www.next, switched in here so the UI always matches the daemon that starts;
+# `cargo xtask deploy --web` switches www directly, without a restart. Without www the
+# embedded copy is served.
+ExecStartPre=-/bin/sh -c 'd=/usr/share/usbkvm; [ -L $$d/www.next ] && mv -T $$d/www.next $$d/www || true'
+# How this start runs the daemon: the files of the unit and its drop-ins (`usbkvm --reload`
+# restarts in place only when the next start would run it the same way) and the unit alone
+# (what `cargo xtask deploy` saves for --rollback with the running build), for this start's
+# InvocationID, and only when the files on disk are what systemd has loaded.
+ExecStartPre=-/usr/bin/usbkvm --record-start
+# On boot the host sometimes ignores the first attach (UDC stays "not attached")
+# even though the cable carries data. A soft disconnect/connect makes it enumerate.
+ExecStartPost=-/bin/sh -c 'g=/sys/kernel/config/usb_gadget/usbkvm; u=; for i in $$(seq 30); do u=$$(cat $$g/UDC 2>/dev/null); [ -n "$$u" ] && break; sleep 1; done; [ -n "$$u" ] || exit 0; s=/sys/class/udc/$$u; sleep 3; [ "$$(cat $$s/state)" = "not attached" ] || exit 0; echo disconnect > $$s/soft_connect; sleep 1; echo connect > $$s/soft_connect'
+# Detach from the host before the process goes away. Otherwise the host keeps
+# talking to a device whose endpoints nobody services, and its display driver
+# can block (seen with Windows' DisplayLink driver).
+ExecStop=-/bin/sh -c 'echo "" > /sys/kernel/config/usb_gadget/usbkvm/UDC; sleep 1'
+# No core dumps: while the kernel writes one, the gadget stays attached and
+# nobody reads the bulk endpoint, which can block the host's display driver.
+LimitCORE=0
+# A fixed mmap threshold makes glibc map every buffer of 128 KB or more and give it
+# back when freed. With the default dynamic threshold the frame and encoder buffers
+# end up on the heap and stay: the daemon settled near 95 MB live, 44 MB in replay
+# (37 MB live and 20 MB in replay with it, for 6-15% more CPU; docs/results.md).
+Environment=MALLOC_MMAP_THRESHOLD_=131072
+# On SIGTERM the daemon unbinds the UDC itself (already done by ExecStop) and
+# exits within a few seconds. The unbind in ExecStop usually takes under 3 s, but
+# now and then the kernel holds it 10-14 s (the Pi's firmware calls time out at the
+# same moment); the limit covers that without waiting 90 s for a stuck one.
+TimeoutStopSec=30
+# `systemctl reload usbkvm` restarts in place: the daemon execs /usr/bin/usbkvm (a new build
+# after `cargo xtask deploy`) in the same process with the USB function still open and bound,
+# so the host sees no re-plug. `usbkvm --reload` checks first that the running build and the
+# installed one hand over in the same version and that this unit still starts the daemon the
+# way it was started (else the reload fails and nothing changes), waits for the new process,
+# and switches www to www.next (ExecStartPre does not run on a reload).
+ExecReload=/usr/bin/usbkvm --reload $MAINPID
+# After a crash, a restart is a re-plug, and re-plugs in quick succession hung Windows'
+# DisplayLink driver: the first comes after 1 s, later ones further apart, up to 30 s.
+Restart=always
+RestartSec=1
+RestartSteps=4
+RestartMaxDelaySec=30
+# It runs as root (the gadget, FunctionFS mounts, /proc/sys/net and nmcli need it) and parses
+# what the host and the network send: no more than that. Nothing here makes a mount
+# namespace, so its FunctionFS mounts stay the system's.
+NoNewPrivileges=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+RestrictRealtime=yes
+RestrictNamespaces=yes
+SystemCallArchitectures=native
+# nmcli (D-Bus) and iw (netlink) inherit these.
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK
+CapabilityBoundingSet=~CAP_SYS_MODULE CAP_SYS_BOOT CAP_SYS_PTRACE CAP_SYS_TIME CAP_SYSLOG CAP_MAC_ADMIN CAP_MAC_OVERRIDE CAP_AUDIT_CONTROL CAP_LINUX_IMMUTABLE CAP_SYS_PACCT CAP_WAKE_ALARM
+
+[Install]
+WantedBy=multi-user.target

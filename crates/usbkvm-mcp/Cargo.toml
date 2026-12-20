@@ -1,0 +1,16 @@
+[package]
+name = "usbkvm-mcp"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+description = "MCP server (stdio) that lets an AI agent see and control a computer through a UsbKVM device"
+
+[[bin]]
+name = "usbkvm-mcp"
+path = "src/main.rs"
+
+[dependencies]
+base64 = "0.22"
+serde_json = "1"
+ureq = { version = "3", default-features = false, features = ["rustls", "json"] }

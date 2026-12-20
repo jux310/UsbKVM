@@ -1,0 +1,854 @@
+//! Keyboard and mouse input to the host: the HID report state and the reports sent.
+//!
+//! The server keeps the report state (keys held, buttons, absolute position) and builds the
+//! reports; [`HidDevice`] only opens the device nodes and writes bytes.
+
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use tokio::sync::Mutex;
+
+use crate::backend::{HidDevice, HidFunction, HidWriter, Rect, Screen, Usb};
+use crate::logger;
+
+/// One key press or release (`KeyScan`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct KeyScan {
+    /// HID keyboard usage (0xE0 to 0xE7 are the modifiers).
+    pub usage: u8,
+    pub down: bool,
+    /// Milliseconds to wait before this scan.
+    pub delay: u8,
+}
+
+impl KeyScan {
+    pub fn new(usage: u8, down: bool) -> Self {
+        Self { usage, down, delay: 0 }
+    }
+
+    pub fn with_delay(usage: u8, down: bool, delay: u8) -> Self {
+        Self { usage, down, delay }
+    }
+
+    fn modifier(&self) -> Option<u8> {
+        (0xE0..=0xE7).contains(&self.usage).then(|| 1 << (self.usage - 0xE0))
+    }
+}
+
+/// Pointer buttons as the APIs name them (`PointerButtons`).
+pub mod buttons {
+    pub const NONE: u8 = 0;
+    pub const LEFT: u8 = 1;
+    pub const MIDDLE: u8 = 2;
+    pub const RIGHT: u8 = 4;
+    pub const ALL: u8 = LEFT | MIDDLE | RIGHT;
+}
+
+/// One pointer event (`PointerEvent`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct PointerEvent {
+    /// `buttons::*` pressed by this event.
+    pub down: u8,
+    /// `buttons::*` released by this event.
+    pub up: u8,
+    /// Absolute mouse: screen pixels. Boot mouse: relative movement.
+    pub position: Option<(i16, i16)>,
+    pub wheel: i8,
+    /// Milliseconds to wait before this event.
+    pub delay: u8,
+}
+
+impl PointerEvent {
+    pub fn new(down: u8, up: u8, position: Option<(i16, i16)>, wheel: i8, delay: u8) -> Self {
+        Self { down, up, position, wheel, delay }
+    }
+}
+
+/// API buttons to HID buttons (left 1, right 2, middle 4).
+fn to_hid_buttons(b: u8) -> u8 {
+    (if b & buttons::LEFT != 0 { 1 } else { 0 }) | (if b & buttons::MIDDLE != 0 { 4 } else { 0 }) | (if b & buttons::RIGHT != 0 { 2 } else { 0 })
+}
+
+/// Boot keyboard report: modifiers, reserved, 6 key slots.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct KeyboardReport(pub [u8; 8]);
+
+impl KeyboardReport {
+    fn add_modifiers(mut self, m: u8) -> Self {
+        self.0[0] |= m;
+        self
+    }
+
+    fn remove_modifiers(mut self, m: u8) -> Self {
+        self.0[0] &= !m;
+        self
+    }
+
+    /// Err when the six slots are taken.
+    fn add_key(mut self, key: u8) -> Result<Self, ()> {
+        for i in 2..8 {
+            if self.0[i] == key {
+                return Ok(self);
+            } else if self.0[i] == 0 {
+                self.0[i] = key;
+                return Ok(self);
+            }
+        }
+        Err(())
+    }
+
+    fn remove_key(mut self, key: u8) -> Self {
+        for i in 2..8 {
+            let k = self.0[i];
+            if k == 0 {
+                break;
+            } else if k == key {
+                for j in i + 1..8 {
+                    self.0[j - 1] = self.0[j];
+                }
+                self.0[7] = 0;
+                break;
+            }
+        }
+        self
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct BootMouseReport {
+    buttons: u8,
+    x: i8,
+    y: i8,
+    wheel: i8,
+}
+
+impl BootMouseReport {
+    fn bytes(&self) -> [u8; 4] {
+        [self.buttons, self.x as u8, self.y as u8, self.wheel as u8]
+    }
+}
+
+/// Composite mouse report 1. The id is part of the state: the initial report has id 0, so
+/// the first event always differs from it and is written.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct AbsoluteMouseReport {
+    id: u8,
+    buttons: u8,
+    x: i16,
+    y: i16,
+}
+
+const ABSOLUTE_REPORT_ID: u8 = 1;
+const WHEEL_REPORT_ID: u8 = 2;
+
+impl AbsoluteMouseReport {
+    fn remove_all_buttons(self) -> Self {
+        Self { id: ABSOLUTE_REPORT_ID, buttons: 0, ..self }
+    }
+
+    fn bytes(&self) -> [u8; 6] {
+        let x = self.x.to_le_bytes();
+        let y = self.y.to_le_bytes();
+        [self.id, self.buttons, x[0], x[1], y[0], y[1]]
+    }
+}
+
+/// Bytes of [`HidController::freeze`]: keyboard (8), boot mouse (4) and absolute mouse (6)
+/// reports, and the stale flag.
+pub const HELD_LEN: usize = 19;
+
+#[derive(Default)]
+pub struct HidState {
+    keyboard: KeyboardReport,
+    boot_mouse: BootMouseReport,
+    absolute: AbsoluteMouseReport,
+}
+
+/// Serializes keyboard and mouse batches (`_hidLock`) and keeps the report state.
+pub struct HidController {
+    device: Arc<dyn HidDevice>,
+    usb: Arc<dyn Usb>,
+    screen: Arc<dyn Screen>,
+    state: Mutex<HidState>,
+    /// `--allow-replug`: an explicit mouse type change may switch the mouse function.
+    allow_replug: bool,
+    /// A report timed out (the host suspended USB): the host may hold a press whose
+    /// release never got through, so everything is released when it takes reports again.
+    stale: std::sync::atomic::AtomicBool,
+    /// The last [`HidController::content_area`].
+    content: std::sync::Mutex<Option<ContentArea>>,
+}
+
+/// A content area found in the frame of `seq` and `size`, at `at`.
+#[derive(Clone, Copy)]
+struct ContentArea {
+    seq: u32,
+    at: Instant,
+    size: (u32, u32),
+    rect: Rect,
+}
+
+/// How long a found content area is used for a changed frame before the frame is looked at
+/// again (the scan reads the bars' pixels, and pointer moves come many times a second).
+const CONTENT_RECHECK: Duration = Duration::from_millis(250);
+
+/// Outcome of a mouse batch.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PointerResult {
+    /// Sent, or nothing to send to (no device node and no display either).
+    Sent,
+    /// The device rejected a report or could not be opened.
+    Failed,
+    /// The batch needs the other mouse function, and switching would re-plug the device: only
+    /// an explicit change with `--allow-replug` may. Nothing was sent.
+    SwitchRefused,
+}
+
+impl PointerResult {
+    pub fn sent(self) -> bool {
+        self == PointerResult::Sent
+    }
+}
+
+/// Keys and buttons the host sees held now.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Held {
+    /// HID usages, modifiers (0xE0 to 0xE7) first.
+    pub keys: Vec<u8>,
+    /// `buttons::*`.
+    pub buttons: u8,
+}
+
+impl Held {
+    pub fn is_empty(&self) -> bool {
+        self.keys.is_empty() && self.buttons == 0
+    }
+}
+
+enum BatchError {
+    Io(std::io::Error),
+    NoKeySlot,
+}
+
+impl From<std::io::Error> for BatchError {
+    fn from(e: std::io::Error) -> Self {
+        Self::Io(e)
+    }
+}
+
+async fn blocking<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> T {
+    tokio::task::spawn_blocking(f).await.expect("HID task panicked")
+}
+
+async fn open(device: &Arc<dyn HidDevice>, function: HidFunction, may_switch: bool) -> std::io::Result<Option<Box<dyn HidWriter>>> {
+    let device = device.clone();
+    blocking(move || device.open(function, may_switch)).await
+}
+
+/// API buttons from HID buttons.
+fn from_hid_buttons(b: u8) -> u8 {
+    (if b & 1 != 0 { buttons::LEFT } else { 0 }) | (if b & 4 != 0 { buttons::MIDDLE } else { 0 }) | (if b & 2 != 0 { buttons::RIGHT } else { 0 })
+}
+
+async fn write(writer: Box<dyn HidWriter>, report: Vec<u8>) -> (Box<dyn HidWriter>, std::io::Result<()>) {
+    blocking(move || {
+        let mut writer = writer;
+        let result = writer.write_report(&report);
+        (writer, result)
+    })
+    .await
+}
+
+async fn delay(ms: u8) {
+    if ms > 0 {
+        tokio::time::sleep(Duration::from_millis(ms as u64)).await;
+    }
+}
+
+fn log_batch_error(what: &str, error: &BatchError) {
+    match error {
+        BatchError::Io(e) if logger::is_io_error_ignored(e) => {}
+        BatchError::Io(e) => logger::error_with(what, e),
+        BatchError::NoKeySlot => logger::error_with(what, &"No key press slot available"),
+    }
+}
+
+impl HidController {
+    /// Logs a failed batch; a timed-out report marks the input stale (see `stale`).
+    fn failed(&self, what: &str, error: &BatchError) {
+        if matches!(error, BatchError::Io(e) if e.kind() == std::io::ErrorKind::TimedOut) {
+            self.stale.store(true, std::sync::atomic::Ordering::SeqCst);
+        }
+        log_batch_error(what, error);
+    }
+
+    /// After a report timed out: releases the keys and buttons the state holds (the host
+    /// may hold them with no release coming), once the host takes reports again. Called
+    /// when USB is configured again; batches do the same first, under the same lock.
+    pub async fn release_if_stale(&self) {
+        if self.stale.load(std::sync::atomic::Ordering::SeqCst) {
+            let mut state = self.state.lock().await;
+            self.release_stale(&mut state).await;
+        }
+    }
+
+    /// The release of [`release_if_stale`](Self::release_if_stale), under the state lock.
+    /// False while the host still takes no reports (it stays stale): the batch fails
+    /// without waiting for its own reports to time out too. Any other error is logged and
+    /// that part counts as released, so it cannot block all input.
+    async fn release_stale(&self, state: &mut HidState) -> bool {
+        if !self.stale.load(std::sync::atomic::Ordering::SeqCst) {
+            return true;
+        }
+        let what = "Cannot release the input held before the host stopped taking reports";
+        if state.keyboard != KeyboardReport::default() {
+            let result = match open(&self.device, HidFunction::Keyboard, false).await {
+                Ok(Some(w)) => write(w, vec![0; 8]).await.1,
+                Ok(None) => Ok(()),
+                Err(e) => Err(e),
+            };
+            if let Err(e) = result {
+                logger::error_with(what, &e);
+                if e.kind() == std::io::ErrorKind::TimedOut {
+                    return false;
+                }
+            }
+            state.keyboard = KeyboardReport::default();
+        }
+        // An absolute report always has a position: the release is at the last one sent.
+        let (function, report) = if state.absolute.buttons != 0 {
+            let report = state.absolute.remove_all_buttons();
+            (HidFunction::AbsoluteMouse, report.bytes().to_vec())
+        } else {
+            (HidFunction::BootMouse, vec![0; 4])
+        };
+        if state.absolute.buttons | state.boot_mouse.buttons != 0 {
+            let result = match open(&self.device, function, false).await {
+                Ok(Some(w)) => write(w, report).await.1,
+                Ok(None) => Ok(()),
+                Err(e) => Err(e),
+            };
+            if let Err(e) = result {
+                logger::error_with(what, &e);
+                if e.kind() == std::io::ErrorKind::TimedOut {
+                    return false;
+                }
+            }
+            state.absolute.buttons = 0;
+            state.boot_mouse.buttons = 0;
+        }
+        self.stale.store(false, std::sync::atomic::Ordering::SeqCst);
+        true
+    }
+
+    pub fn new(device: Arc<dyn HidDevice>, usb: Arc<dyn Usb>, screen: Arc<dyn Screen>, allow_replug: bool) -> Self {
+        Self {
+            device,
+            usb,
+            screen,
+            state: Mutex::new(HidState::default()),
+            stale: std::sync::atomic::AtomicBool::new(false),
+            allow_replug,
+            content: std::sync::Mutex::new(None),
+        }
+    }
+
+    /// The part of the screen the host's desktop fills (`content::content_rect`): where the
+    /// absolute mouse's range lies.
+    pub fn content_area(&self) -> Rect {
+        let (seq, size) = (self.screen.seq(), self.screen.size());
+        let mut cached = self.content.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(c) = *cached
+            && c.size == size
+            && (c.seq == seq || c.at.elapsed() < CONTENT_RECHECK)
+        {
+            return c.rect;
+        }
+        let mut found = ContentArea { seq, at: Instant::now(), size, rect: Rect { x: 0, y: 0, width: size.0, height: size.1 } };
+        self.screen.with_frame(&mut |pixels, width, height, seq| {
+            found = ContentArea { seq, at: Instant::now(), size: (width, height), rect: crate::content::content_rect(pixels, width, height) };
+        });
+        if cached.is_none_or(|c| c.rect != found.rect) {
+            let r = found.rect;
+            logger::debug(|| format!("Desktop area on the screen: {}x{} at {},{}", r.width, r.height, r.x, r.y));
+        }
+        *cached = Some(found);
+        found.rect
+    }
+
+    pub fn absolute_mouse_active(&self) -> bool {
+        self.device.absolute_mouse_active()
+    }
+
+    /// For a restart in place: the reports the host last got (it keeps holding what they
+    /// press) and the batch lock, which stops any further report until the process is
+    /// replaced. `None` while a batch runs (try again later). Call it off the async runtime.
+    pub fn freeze(&self) -> Option<(tokio::sync::MutexGuard<'_, HidState>, [u8; HELD_LEN])> {
+        let state = self.state.try_lock().ok()?;
+        let mut held = [0u8; HELD_LEN];
+        held[..8].copy_from_slice(&state.keyboard.0);
+        held[8..12].copy_from_slice(&state.boot_mouse.bytes());
+        held[12..18].copy_from_slice(&state.absolute.bytes());
+        held[18] = self.stale.load(std::sync::atomic::Ordering::SeqCst) as u8;
+        Some((state, held))
+    }
+
+    /// Takes over what [`Self::freeze`] returned in the previous process, before any batch
+    /// (false when one runs already).
+    pub fn thaw(&self, held: &[u8; HELD_LEN]) -> bool {
+        let Ok(mut state) = self.state.try_lock() else { return false };
+        state.keyboard = KeyboardReport(held[..8].try_into().expect("8 bytes"));
+        state.boot_mouse = BootMouseReport { buttons: held[8], x: held[9] as i8, y: held[10] as i8, wheel: held[11] as i8 };
+        state.absolute =
+            AbsoluteMouseReport { id: held[12], buttons: held[13], x: i16::from_le_bytes([held[14], held[15]]), y: i16::from_le_bytes([held[16], held[17]]) };
+        self.stale.store(held[18] != 0, std::sync::atomic::Ordering::SeqCst);
+        true
+    }
+
+    /// Whether a change of mouse type (a re-plug) may happen at all: `--allow-replug`.
+    pub fn replug_allowed(&self) -> bool {
+        self.allow_replug
+    }
+
+    /// Keys and buttons held now, as the reports sent so far left them.
+    pub async fn held(&self) -> Held {
+        Self::held_in(&*self.state.lock().await)
+    }
+
+    /// [`held`](Self::held) without waiting: `None` while a batch is being sent.
+    pub fn try_held(&self) -> Option<Held> {
+        self.state.try_lock().ok().map(|state| Self::held_in(&state))
+    }
+
+    fn held_in(state: &HidState) -> Held {
+        let report = state.keyboard.0;
+        let mut keys: Vec<u8> = (0..8u8).filter(|i| report[0] & (1 << i) != 0).map(|i| 0xE0 + i).collect();
+        keys.extend(report[2..].iter().copied().filter(|k| *k != 0));
+        Held { keys, buttons: from_hid_buttons(state.absolute.buttons | state.boot_mouse.buttons) }
+    }
+
+    /// Boot keyboard reports: true when sent, or when there is no keyboard node and the
+    /// display function is not enabled either (nothing to send to).
+    pub async fn send_keyboard(&self, scans: &[KeyScan], reset: bool) -> bool {
+        let mut state = self.state.lock().await;
+        if !self.release_stale(&mut state).await {
+            return false;
+        }
+        let writer = match open(&self.device, HidFunction::Keyboard, false).await {
+            Ok(Some(w)) => w,
+            Ok(None) => return !self.usb.display_enabled(),
+            Err(e) => {
+                self.failed("Error in HID keyboard gadget", &BatchError::Io(e));
+                return false;
+            }
+        };
+
+        match Self::keyboard_batch(writer, &mut state.keyboard, scans, reset).await {
+            Ok(()) => true,
+            Err(e) => {
+                self.failed("Error in HID keyboard gadget", &e);
+                false
+            }
+        }
+    }
+
+    /// Updates `last` after every report written, so a batch that fails midway leaves the
+    /// state the host has. A reset always writes its report, in case the host has keys the
+    /// state does not know about (a batch dropped while a write was in flight).
+    async fn keyboard_batch(mut writer: Box<dyn HidWriter>, last: &mut KeyboardReport, scans: &[KeyScan], mut reset: bool) -> Result<(), BatchError> {
+        for scan in scans {
+            delay(scan.delay).await;
+            let base = if reset { KeyboardReport::default() } else { *last };
+            let force = std::mem::take(&mut reset);
+            let report = match scan.modifier() {
+                Some(m) if scan.down => base.add_modifiers(m),
+                Some(m) => base.remove_modifiers(m),
+                None if scan.down => base.add_key(scan.usage).map_err(|_| BatchError::NoKeySlot)?,
+                None => base.remove_key(scan.usage),
+            };
+            if force || report != *last {
+                let (w, result) = write(writer, report.0.to_vec()).await;
+                writer = w;
+                result?;
+                *last = report;
+            }
+        }
+        Ok(())
+    }
+
+    /// Opens a mouse function for one batch: `Err` is the result to return. Only an explicit
+    /// `switch` with `--allow-replug` may change the mouse function; ordinary input and
+    /// cleanup never do, whatever they ask for.
+    async fn open_mouse(&self, function: HidFunction, switch: bool) -> Result<Box<dyn HidWriter>, PointerResult> {
+        match open(&self.device, function, switch && self.allow_replug).await {
+            Ok(Some(w)) => Ok(w),
+            Ok(None) => Err(if self.usb.display_enabled() { PointerResult::Failed } else { PointerResult::Sent }),
+            Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => Err(PointerResult::SwitchRefused),
+            Err(e) => {
+                self.failed("Error in HID mouse gadget", &BatchError::Io(e));
+                Err(PointerResult::Failed)
+            }
+        }
+    }
+
+    /// Boot mouse reports. With `switch`, switches to the boot mouse function if needed and
+    /// allowed (see [`open_mouse`](Self::open_mouse)).
+    pub async fn send_boot_mouse(&self, events: &[PointerEvent], reset: bool, switch: bool) -> PointerResult {
+        let mut state = self.state.lock().await;
+        if !self.release_stale(&mut state).await {
+            return PointerResult::Failed;
+        }
+        let mut writer = match self.open_mouse(HidFunction::BootMouse, switch).await {
+            Ok(w) => w,
+            Err(result) => return result,
+        };
+
+        state.absolute = AbsoluteMouseReport::default();
+        let mut reset = reset;
+        for event in events {
+            delay(event.delay).await;
+            let last = state.boot_mouse;
+            let base = if reset { BootMouseReport { buttons: 0, ..last } } else { last };
+            reset = false;
+            let clamp = |v: Option<i16>| v.map_or(0, |v| v.clamp(-127, 127) as i8);
+            let report = BootMouseReport {
+                buttons: (base.buttons | to_hid_buttons(event.down)) & !to_hid_buttons(event.up),
+                x: clamp(event.position.map(|p| p.0)),
+                y: clamp(event.position.map(|p| p.1)),
+                wheel: event.wheel,
+            };
+            let (w, result) = write(writer, report.bytes().to_vec()).await;
+            writer = w;
+            if let Err(e) = result {
+                self.failed("Error in HID mouse gadget", &BatchError::Io(e));
+                return PointerResult::Failed;
+            }
+            state.boot_mouse = report;
+        }
+        PointerResult::Sent
+    }
+
+    /// Absolute mouse reports: positions are screen pixels, scaled to 0..32767 across the
+    /// desktop's area of the screen ([`HidController::content_area`]: the whole screen unless
+    /// the host pads a duplicated desktop of another shape with black bars). With `switch`, switches to the absolute mouse function if needed
+    /// and allowed.
+    pub async fn send_absolute_mouse(&self, events: &[PointerEvent], reset: bool, switch: bool) -> PointerResult {
+        let mut state = self.state.lock().await;
+        if !self.release_stale(&mut state).await {
+            return PointerResult::Failed;
+        }
+        let mut writer = match self.open_mouse(HidFunction::AbsoluteMouse, switch).await {
+            Ok(w) => w,
+            Err(result) => return result,
+        };
+
+        state.boot_mouse = BootMouseReport::default();
+        let mut reset = reset;
+        for event in events {
+            delay(event.delay).await;
+            let last = state.absolute;
+            let base = if reset { last.remove_all_buttons() } else { last };
+            let force = std::mem::take(&mut reset);
+            let area = if event.position.is_some() { self.content_area() } else { Rect { x: 0, y: 0, width: 0, height: 0 } };
+            let report = AbsoluteMouseReport {
+                id: ABSOLUTE_REPORT_ID,
+                buttons: (base.buttons | to_hid_buttons(event.down)) & !to_hid_buttons(event.up),
+                x: event.position.map_or(last.x, |p| scale_coordinate(offset(p.0, area.x), area.width)),
+                y: event.position.map_or(last.y, |p| scale_coordinate(offset(p.1, area.y), area.height)),
+            };
+
+            if force || report != last {
+                let (w, result) = write(writer, report.bytes().to_vec()).await;
+                writer = w;
+                if let Err(e) = result {
+                    self.failed("Error in HID mouse gadget", &BatchError::Io(e));
+                    return PointerResult::Failed;
+                }
+                state.absolute = report;
+            }
+
+            if event.wheel != 0 {
+                let (w, result) = write(writer, vec![WHEEL_REPORT_ID, event.wheel as u8]).await;
+                writer = w;
+                if let Err(e) = result {
+                    self.failed("Error in HID mouse gadget", &BatchError::Io(e));
+                    return PointerResult::Failed;
+                }
+            }
+        }
+        PointerResult::Sent
+    }
+}
+
+/// A screen position relative to the content area's edge at `start` (negative: in the bar
+/// before it, which [`scale_coordinate`] clamps to the edge).
+fn offset(position: i16, start: u32) -> i16 {
+    (position as i64 - start as i64).clamp(i16::MIN as i64, i16::MAX as i64) as i16
+}
+
+/// `position / max * 32767`, truncated toward zero and clamped to 0..=32767; 0 while the
+/// screen size is unknown (`max` 0).
+pub fn scale_coordinate(position: i16, max: u32) -> i16 {
+    if max == 0 {
+        return 0;
+    }
+    let scaled = (position as f64 / max as f64 * i16::MAX as f64) as i64; // truncates toward zero
+    scaled.clamp(0, i16::MAX as i64) as i16
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::fake::{FakeHid, FakeScreen, FakeUsb};
+
+    fn controller() -> (HidController, Arc<FakeHid>) {
+        let screen = Arc::new(FakeScreen::new(1000, 500));
+        let hid = Arc::new(FakeHid::new());
+        let usb = Arc::new(FakeUsb::configured());
+        (HidController::new(hid.clone(), usb, screen, true), hid)
+    }
+
+    #[tokio::test]
+    async fn keyboard_reports() {
+        let (c, hid) = controller();
+        let scans = [
+            KeyScan::new(0xE1, true),
+            KeyScan::new(0x04, true),
+            KeyScan::new(0x04, true),
+            KeyScan::new(0x05, true),
+            KeyScan::new(0x04, false),
+            KeyScan::new(0xE1, false),
+            KeyScan::new(0x05, false),
+        ];
+        assert!(c.send_keyboard(&scans, false).await);
+        assert_eq!(
+            hid.take(HidFunction::Keyboard),
+            vec![
+                vec![2, 0, 0, 0, 0, 0, 0, 0],
+                vec![2, 0, 4, 0, 0, 0, 0, 0],
+                vec![2, 0, 4, 5, 0, 0, 0, 0],
+                vec![2, 0, 5, 0, 0, 0, 0, 0],
+                vec![0, 0, 5, 0, 0, 0, 0, 0],
+                vec![0; 8],
+            ]
+        );
+
+        // State carries over; reset starts from an empty report.
+        assert!(c.send_keyboard(&[KeyScan::new(0x06, true)], false).await);
+        assert!(c.send_keyboard(&[KeyScan::new(0x07, true)], true).await);
+        assert_eq!(hid.take(HidFunction::Keyboard), vec![vec![0, 0, 6, 0, 0, 0, 0, 0], vec![0, 0, 7, 0, 0, 0, 0, 0]]);
+    }
+
+    /// A restart in place: the next process knows what the host holds, so a key-up after it
+    /// is sent (not dropped as unchanged), and no report goes out while frozen.
+    #[tokio::test]
+    async fn held_reports_carry_over_a_restart() {
+        let (old, _) = controller();
+        assert!(old.send_keyboard(&[KeyScan::new(0xE1, true), KeyScan::new(4, true)], false).await);
+        assert!(old.send_absolute_mouse(&[PointerEvent::new(buttons::LEFT, 0, Some((10, 20)), 0, 0)], false, false).await.sent());
+        let (guard, held) = old.freeze().unwrap();
+        assert!(old.freeze().is_none(), "frozen: no batch runs until the exec");
+        drop(guard);
+
+        let (new, hid) = controller();
+        assert!(new.thaw(&held));
+        assert_eq!(new.held().await, old.held().await);
+        assert!(new.send_keyboard(&[KeyScan::new(4, false), KeyScan::new(0xE1, false)], false).await);
+        assert_eq!(hid.take(HidFunction::Keyboard), vec![vec![2, 0, 0, 0, 0, 0, 0, 0], vec![0; 8]]);
+        assert!(new.send_absolute_mouse(&[PointerEvent::new(0, buttons::LEFT, None, 0, 0)], false, false).await.sent());
+        let released = hid.take(HidFunction::AbsoluteMouse);
+        assert_eq!(released.len(), 1);
+        assert_eq!(released[0][1], 0, "the button is released at the last position");
+    }
+
+    #[tokio::test]
+    async fn a_timed_out_release_is_sent_when_the_host_is_back() {
+        let (c, hid) = controller();
+        assert!(c.send_keyboard(&[KeyScan::new(4, true)], false).await);
+        hid.take(HidFunction::Keyboard);
+        // Suspended host: the key-up times out.
+        hid.set_time_out_writes(true);
+        assert!(!c.send_keyboard(&[KeyScan::new(4, false)], false).await);
+        hid.set_time_out_writes(false);
+        // USB configured again: the held key released, once; the mouse (no button held) is
+        // left alone, so the pointer does not move.
+        c.release_if_stale().await;
+        assert_eq!(hid.take(HidFunction::Keyboard), vec![vec![0; 8]]);
+        assert!(hid.take(HidFunction::AbsoluteMouse).is_empty());
+        c.release_if_stale().await;
+        assert!(hid.take(HidFunction::Keyboard).is_empty());
+        // A timeout noticed after the host is back: the next batch releases first.
+        assert!(c.send_keyboard(&[KeyScan::new(6, true)], false).await);
+        hid.set_time_out_writes(true);
+        assert!(!c.send_keyboard(&[KeyScan::new(6, false)], false).await);
+        hid.set_time_out_writes(false);
+        assert!(c.send_keyboard(&[KeyScan::new(7, true), KeyScan::new(7, false)], false).await);
+        assert_eq!(hid.take(HidFunction::Keyboard), vec![vec![0, 0, 6, 0, 0, 0, 0, 0], vec![0; 8], vec![0, 0, 7, 0, 0, 0, 0, 0], vec![0; 8]]);
+        // A button left held: while the host is still away a batch fails at the release
+        // (one timeout, not two); once back, the release comes first, at the last position.
+        assert!(c.send_absolute_mouse(&[PointerEvent::new(buttons::LEFT, 0, Some((10, 20)), 0, 0)], false, false).await.sent());
+        hid.take(HidFunction::AbsoluteMouse);
+        hid.set_time_out_writes(true);
+        assert!(!c.send_absolute_mouse(&[PointerEvent::new(0, buttons::LEFT, None, 0, 0)], false, false).await.sent());
+        assert!(!c.send_keyboard(&[KeyScan::new(8, true), KeyScan::new(8, false)], false).await);
+        hid.set_time_out_writes(false);
+        assert_eq!(c.held().await.buttons, buttons::LEFT);
+        assert!(c.send_keyboard(&[KeyScan::new(8, true), KeyScan::new(8, false)], false).await);
+        let released = hid.take(HidFunction::AbsoluteMouse);
+        assert_eq!(released.len(), 1);
+        assert_eq!(released[0][1], 0);
+        assert_eq!(hid.take(HidFunction::Keyboard).len(), 2);
+        assert!(c.held().await.is_empty());
+        // A release that fails otherwise (EIO) is dropped: it does not block the input.
+        assert!(c.send_keyboard(&[KeyScan::new(9, true)], false).await);
+        hid.set_time_out_writes(true);
+        assert!(!c.send_keyboard(&[KeyScan::new(9, false)], false).await);
+        hid.set_time_out_writes(false);
+        hid.set_fail_writes(true);
+        c.release_if_stale().await;
+        hid.set_fail_writes(false);
+        hid.take(HidFunction::Keyboard);
+        assert!(c.held().await.is_empty());
+        assert!(c.send_keyboard(&[KeyScan::new(10, true), KeyScan::new(10, false)], false).await);
+        assert_eq!(hid.take(HidFunction::Keyboard).len(), 2);
+        // An ordinary failure (EIO) does not mark it.
+        hid.set_fail_writes(true);
+        assert!(!c.send_keyboard(&[KeyScan::new(5, true)], false).await);
+        hid.set_fail_writes(false);
+        c.release_if_stale().await;
+        assert!(hid.take(HidFunction::Keyboard).is_empty());
+    }
+
+    #[tokio::test]
+    async fn seventh_key_fails() {
+        let (c, hid) = controller();
+        let scans: Vec<KeyScan> = (4..11).map(|k| KeyScan::new(k, true)).collect();
+        assert!(!c.send_keyboard(&scans, false).await);
+        assert_eq!(hid.take(HidFunction::Keyboard).last(), Some(&vec![0, 0, 4, 5, 6, 7, 8, 9]));
+
+        // The six keys written are held, so releasing them sends release reports.
+        let releases: Vec<KeyScan> = (4..10).map(|k| KeyScan::new(k, false)).collect();
+        assert!(c.send_keyboard(&releases, false).await);
+        let sent = hid.take(HidFunction::Keyboard);
+        assert_eq!(sent.len(), 6);
+        assert_eq!(sent.last(), Some(&vec![0; 8]));
+    }
+
+    #[tokio::test]
+    async fn reset_always_writes() {
+        // The state says nothing is held, but the host may have a key from a dropped batch.
+        let (c, hid) = controller();
+        assert!(c.send_keyboard(&[KeyScan::new(0xE1, false)], true).await);
+        assert_eq!(hid.take(HidFunction::Keyboard), vec![vec![0; 8]]);
+        let release = [PointerEvent::new(buttons::NONE, buttons::ALL, None, 0, 0)];
+        assert!(c.send_absolute_mouse(&release, true, false).await.sent());
+        assert_eq!(hid.take(HidFunction::AbsoluteMouse), vec![vec![1, 0, 0, 0, 0, 0]]);
+    }
+
+    #[tokio::test]
+    async fn absolute_mouse_scaling_and_wheel() {
+        let (c, hid) = controller();
+        let events = [
+            PointerEvent::new(buttons::NONE, buttons::NONE, Some((500, 250)), 0, 0),
+            PointerEvent::new(buttons::LEFT, buttons::NONE, None, 0, 0),
+            PointerEvent::new(buttons::NONE, buttons::NONE, None, -1, 0),
+            PointerEvent::new(buttons::NONE, buttons::LEFT, Some((2000, -5)), 0, 0),
+        ];
+        assert!(c.send_absolute_mouse(&events, false, false).await.sent());
+        assert_eq!(
+            hid.take(HidFunction::AbsoluteMouse),
+            vec![vec![1, 0, 0xFF, 0x3F, 0xFF, 0x3F], vec![1, 1, 0xFF, 0x3F, 0xFF, 0x3F], vec![2, 0xFF], vec![1, 0, 0xFF, 0x7F, 0, 0],]
+        );
+    }
+
+    #[tokio::test]
+    async fn absolute_mouse_covers_the_desktop_between_black_bars() {
+        // A 4:3 desktop duplicated onto 1600x900: black bars of 200 pixels on both sides.
+        let screen = Arc::new(FakeScreen::new(1600, 900));
+        screen.fill(Rect { x: 200, y: 0, width: 1200, height: 900 }, 0x8410);
+        let hid = Arc::new(FakeHid::new());
+        let c = HidController::new(hid.clone(), Arc::new(FakeUsb::configured()), screen.clone(), true);
+        assert_eq!(c.content_area(), Rect { x: 200, y: 0, width: 1200, height: 900 });
+        let moves = [(200, 0), (800, 450), (1400, 900), (50, 450), (1550, 450)];
+        let events: Vec<PointerEvent> = moves.iter().map(|&p| PointerEvent::new(buttons::NONE, buttons::NONE, Some(p), 0, 0)).collect();
+        assert!(c.send_absolute_mouse(&events, true, false).await.sent());
+        let xs: Vec<i16> = hid.take(HidFunction::AbsoluteMouse).iter().map(|r| i16::from_le_bytes([r[2], r[3]])).collect();
+        // The left edge of the desktop, its centre, its right edge, then a point in each bar
+        // (clamped to the nearest edge).
+        assert_eq!(xs, vec![0, 16383, 32767, 0, 32767]);
+
+        // Without bars the whole screen counts again, once the frame changed and the found
+        // area is old enough.
+        screen.fill(Rect { x: 0, y: 0, width: 1600, height: 900 }, 0x8410);
+        tokio::time::sleep(CONTENT_RECHECK).await;
+        assert_eq!(c.content_area(), Rect { x: 0, y: 0, width: 1600, height: 900 });
+    }
+
+    #[tokio::test]
+    async fn boot_mouse_writes_every_event() {
+        let (c, hid) = controller();
+        let events = [
+            PointerEvent::new(buttons::RIGHT, buttons::NONE, Some((300, -300)), 1, 0),
+            PointerEvent::new(buttons::NONE, buttons::NONE, None, 0, 0),
+            PointerEvent::new(buttons::NONE, buttons::NONE, None, 0, 0),
+        ];
+        assert!(c.send_boot_mouse(&events, false, true).await.sent());
+        assert_eq!(hid.take(HidFunction::BootMouse), vec![vec![2, 127, 0x81, 1], vec![2, 0, 0, 0], vec![2, 0, 0, 0]]);
+        assert!(c.send_boot_mouse(&[PointerEvent::default()], true, false).await.sent());
+        assert_eq!(hid.take(HidFunction::BootMouse), vec![vec![0, 0, 0, 0]]);
+    }
+
+    #[tokio::test]
+    async fn missing_node_depends_on_display() {
+        let screen = Arc::new(FakeScreen::new(100, 100));
+        let hid = Arc::new(FakeHid::new());
+        hid.set_present(false);
+        let usb = Arc::new(FakeUsb::configured());
+        let c = HidController::new(hid.clone(), usb.clone(), screen, false);
+        assert!(!c.send_keyboard(&[KeyScan::new(4, true)], false).await);
+        usb.set_display_enabled(false);
+        assert!(c.send_keyboard(&[KeyScan::new(4, true)], false).await);
+    }
+
+    #[tokio::test]
+    async fn only_an_explicit_allowed_change_switches_the_mouse() {
+        let screen = Arc::new(FakeScreen::new(100, 100));
+        let hid = Arc::new(FakeHid::new());
+        let usb = Arc::new(FakeUsb::configured());
+        let event = [PointerEvent::new(buttons::LEFT, buttons::NONE, Some((1, 1)), 0, 0)];
+        // Without --allow-replug, even an explicit change (and with the display off) is refused.
+        let c = HidController::new(hid.clone(), usb.clone(), screen.clone(), false);
+        usb.set_display_enabled(false);
+        assert_eq!(c.send_boot_mouse(&event, true, true).await, PointerResult::SwitchRefused);
+        assert!(hid.take(HidFunction::BootMouse).is_empty());
+        assert_eq!(hid.switches(), 0);
+
+        // With it, ordinary input still never switches; the explicit change does.
+        let c = HidController::new(hid.clone(), usb.clone(), screen, true);
+        assert_eq!(c.send_boot_mouse(&event, false, false).await, PointerResult::SwitchRefused);
+        assert_eq!(hid.switches(), 0);
+        assert!(c.send_absolute_mouse(&event, false, false).await.sent());
+        assert_eq!(c.held().await, Held { keys: vec![], buttons: buttons::LEFT });
+        assert!(c.send_boot_mouse(&[PointerEvent::default()], true, true).await.sent());
+        assert_eq!(hid.switches(), 1);
+        assert!(!c.absolute_mouse_active());
+    }
+
+    #[tokio::test]
+    async fn held_keys() {
+        let (c, _) = controller();
+        assert!(c.send_keyboard(&[KeyScan::new(0xE0, true), KeyScan::new(0x04, true)], false).await);
+        assert_eq!(c.held().await, Held { keys: vec![0xE0, 0x04], buttons: 0 });
+        assert!(c.send_keyboard(&[KeyScan::new(0xE1, false)], true).await);
+        assert!(c.held().await.is_empty());
+    }
+
+    #[test]
+    fn coordinate_scaling() {
+        assert_eq!(scale_coordinate(0, 1920), 0);
+        assert_eq!(scale_coordinate(1919, 1920), 32749);
+        assert_eq!(scale_coordinate(1920, 1920), 32767);
+        assert_eq!(scale_coordinate(-1, 1920), 0);
+        assert_eq!(scale_coordinate(100, 0), 0);
+    }
+}

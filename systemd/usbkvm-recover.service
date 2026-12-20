@@ -1,0 +1,49 @@
+[Unit]
+Description=UsbKVM USB controller and Wi-Fi recovery
+# Run by usbkvm-recover.timer. When the host resets the bus while bulk reads are
+# queued (Windows does it at every boot, after the firmware enumerated the
+# device), the Pi's dwc2 controller can time out stopping the OUT endpoints
+# ("dwc2_hsotg_ep_stop_xfr: timeout GINTSTS.GOUTNAKEFF") and never finish an
+# enumeration again: the host keeps trying, gives up, and the UDC stays "not
+# attached". A soft disconnect or restarting usbkvm does not clear it, and
+# unbinding the dwc2 driver oopsed the kernel once, so this reboots the Pi. The
+# reboot skips stopping services (--force --force, after a sync): usbkvm's
+# ExecStop unbinds the gadget from the wedged controller, which hung the Pi once.
+# It acts only when the host tried to enumerate in the last 15 minutes (a Pi with
+# no host is left alone), after 30 s of "not attached", at most every 10 minutes.
+# The host has already dropped the device, so this counts as plugging it in, not
+# as a second re-plug.
+#
+# It also reboots the Pi when no Wi-Fi device has been connected (to a network or
+# as the setup network) for 5 minutes: a USB unbind can stall the Pi's firmware
+# and SDIO for 10 s or more, and once (a deploy's restart) the Wi-Fi never came
+# back, so the Pi was unreachable and could not start its setup network either,
+# until it was unplugged. The kernel log goes to /var/lib/usbkvm-recover.wifi.log
+# first (the journal is not kept across boots). A reboot re-plugs the host, so
+# while the Wi-Fi stays down after one, the next waits for an hour of uptime (not
+# the clock: the Pi has no RTC). Nothing happens while the Wi-Fi radio is off
+# (`nmcli radio wifi`) or NetworkManager is not running.
+
+[Service]
+Type=oneshot
+ExecStart=/bin/sh -c '\
+  u=$$(ls /sys/class/udc 2>/dev/null | head -n1); [ -n "$$u" ] || exit 0; \
+  since=/run/usbkvm-recover.since; last=/var/lib/usbkvm-recover.last; now=$$(cut -d. -f1 /proc/uptime); \
+  if [ "$$(cat /sys/class/udc/$$u/state)" != "not attached" ]; then rm -f $$since; exit 0; fi; \
+  [ -f $$since ] || { echo $$now > $$since; exit 0; }; \
+  [ $$((now - $$(cat $$since))) -ge 30 ] || exit 0; \
+  journalctl -k --since "-15min" -o cat --no-pager | grep -q "new device is high-speed" || exit 0; \
+  t=$$(date +%%s); [ -f $$last ] && [ $$((t - $$(cat $$last))) -lt 600 ] && exit 0; \
+  echo "USB not attached for $$((now - $$(cat $$since))) s while the host tries to enumerate: rebooting"; \
+  echo $$t > $$last; sync; systemctl reboot --force --force'
+ExecStart=/bin/sh -c '\
+  since=/run/usbkvm-recover.wifi.since; marker=/var/lib/usbkvm-recover.wifi.rebooted; now=$$(cut -d. -f1 /proc/uptime); \
+  if [ "$$(nmcli radio wifi 2>/dev/null)" != enabled ]; then rm -f $$since; exit 0; fi; \
+  devices=$$(nmcli -t -f TYPE,STATE device 2>/dev/null) || { rm -f $$since; exit 0; }; \
+  if echo "$$devices" | grep -q "^wifi:connected"; then rm -f $$since $$marker; exit 0; fi; \
+  [ -f $$since ] || { echo $$now > $$since; exit 0; }; \
+  [ $$((now - $$(cat $$since))) -ge 300 ] || exit 0; \
+  [ -f $$marker ] && [ $$now -lt 3600 ] && exit 0; \
+  echo "No Wi-Fi connection for $$((now - $$(cat $$since))) s: rebooting"; \
+  { date; nmcli -t -f DEVICE,TYPE,STATE device; dmesg | tail -n 300; } > /var/lib/usbkvm-recover.wifi.log 2>&1; \
+  touch $$marker && sync || exit 0; systemctl reboot --force --force'
