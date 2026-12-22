@@ -235,13 +235,13 @@ impl Pipeline {
         Arc::new(Pipeline { rects: RectStreamHub::new(store.clone()), h264, shared, store, publisher, counters, observer, workers })
     }
 
-    /// A decoder feeding this pipeline: parallel with `--decode-workers` > 0.
     /// Publishes the framebuffer as if the host had just synced (after a restart in place).
     pub fn publish_now(&self) {
         self.publisher.on_frame_sync(&mut View(&mut self.shared.lock()));
         self.publisher.on_transfer_processed(true, false);
     }
 
+    /// A decoder feeding this pipeline: parallel with `--decode-workers` > 0.
     pub fn decoder(&self) -> Decoder {
         if self.workers > 0 {
             println!("Decoding DisplayLink transfers on {} worker thread(s)", self.workers);

@@ -18,7 +18,7 @@ use std::time::{Duration, Instant};
 use video::jpeg::{Decompressor, Subsampling};
 use video::synthetic::SyntheticSource;
 use video::v4l2::{DEFAULT_DEVICE, V4l2Encoder, V4l2Options};
-use video::wire::{h264_nal_types, parse_h264, parse_rects};
+use video::wire::{h264_nal_types, parse_rects};
 use video::yuv::{self, PlaneSizes};
 use video::*;
 
@@ -30,7 +30,7 @@ fn main() {
         Some("hw") => hw(&args[1..]),
         Some("publisher") => publisher(args.get(1).and_then(|s| s.parse().ok()).unwrap_or(5)),
         _ => {
-            eprintln!("usage: video_bench jpeg|hw|publisher ...");
+            eprintln!("usage: video_bench jpeg|jpeg-seq|hw|publisher ...");
             std::process::exit(2);
         }
     }
@@ -323,29 +323,23 @@ fn hw(args: &[String]) {
                 if key {
                     key_frames.push(i);
                 }
-                // Framed as the stream sends it, to check the parser and the NAL types.
-                stream.push(H264Packet::new(au, w, h, key, None, i as u64 + 1));
+                stream.push(H264Packet::new(au, key, None, i as u64 + 1));
             }
             report("H.264", &ms, &sizes);
-            let mut bytes = Vec::new();
-            for p in &stream {
-                bytes.extend_from_slice(p.bytes());
-            }
-            let records = parse_h264(&bytes).expect("stream parses");
             let mut annexb = Vec::new();
-            for (i, r) in records.iter().enumerate() {
-                let nals = h264_nal_types(r.access_unit);
+            for (i, p) in stream.iter().enumerate() {
+                let nals = h264_nal_types(p.access_unit());
                 let has_idr = nals.contains(&5);
                 let slices = nals.iter().filter(|&&t| (1..=5).contains(&t)).count();
                 let sps_pps = nals.contains(&7) && nals.contains(&8);
-                if r.key_frame != has_idr || slices == 0 || (has_idr && !sps_pps) || (r.width as usize, r.height as usize) != (w, h) {
-                    println!("H.264 frame {i}: key flag {} NAL types {nals:?}: INVALID", r.key_frame);
+                if p.key_frame() != has_idr || slices == 0 || (has_idr && !sps_pps) {
+                    println!("H.264 frame {i}: key flag {} NAL types {nals:?}: INVALID", p.key_frame());
                     ok = false;
                 }
                 if i == 0 || i == frames / 2 || i == 1 {
-                    println!("H.264 frame {i}: key {} NAL types {nals:?}", r.key_frame);
+                    println!("H.264 frame {i}: key {} NAL types {nals:?}", p.key_frame());
                 }
-                annexb.extend_from_slice(r.access_unit);
+                annexb.extend_from_slice(p.access_unit());
             }
             ok &= key_frames.first() == Some(&0) && key_frames.contains(&(frames / 2));
             let path = format!("{out_dir}/rs-frame.h264");

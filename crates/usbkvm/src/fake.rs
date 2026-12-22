@@ -227,7 +227,7 @@ impl StatisticsSource for FakeStats {
 pub struct FakeVideo {
     screen: Arc<dyn Screen>,
     stats: Arc<FakeStats>,
-    /// `video/h264+frames` records sent with [`FakeVideo::send_h264`], once H.264 is turned on.
+    /// Access units sent with [`FakeVideo::send_h264`], once H.264 is turned on.
     h264: Mutex<Option<tokio::sync::broadcast::Sender<Bytes>>>,
 }
 
@@ -242,11 +242,9 @@ impl FakeVideo {
     }
 
     /// Sends one access unit to the H.264 subscribers; returns how many there are.
-    pub fn send_h264(&self, width: u16, height: u16, key_frame: bool, access_unit: &[u8]) -> usize {
+    pub fn send_h264(&self, access_unit: &[u8]) -> usize {
         let Some(tx) = self.h264.lock().unwrap().clone() else { return 0 };
-        let mut record = video::wire::h264_header(width.into(), height.into(), key_frame, access_unit.len()).to_vec();
-        record.extend_from_slice(access_unit);
-        tx.send(Bytes::from(record)).unwrap_or(0)
+        tx.send(Bytes::copy_from_slice(access_unit)).unwrap_or(0)
     }
 }
 

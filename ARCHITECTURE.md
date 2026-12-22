@@ -613,16 +613,16 @@ pub mod yuv { PlaneSizes, convert, rgb565_row_to_rgbx, rgb565_to_rgbx }
 pub mod v4l2 { V4l2Encoder::{is_available, open, begin_frame, pending_frame, finish_frame, encode}, V4l2Options, DEFAULT_DEVICE } // RGB565 to H.264
 
 pub struct RectStreamHub;                       // Clone; new(Arc<FrameStore>)
-impl RectStreamHub { pub fn subscribe(&self, EncoderSettings) -> RectSubscription; pub fn active_groups(&self) -> Vec<EncoderSettings>; }
+impl RectStreamHub { pub fn subscribe(&self, EncoderSettings) -> Option<RectSubscription>; pub fn active_groups(&self) -> Vec<EncoderSettings>; }
 impl RectSubscription { pub fn next(&self) -> impl Future<Output = Option<RectPacket>>;
     pub fn next_blocking(&self, Option<Duration>) -> Option<Option<RectPacket>>; } // drop = leave
 pub struct H264Hub;                             // Clone; new(Arc<FrameStore>, H264Options { bitrate: 6_000_000, fps: 30, device })
 impl H264Hub { pub fn is_available(&self) -> bool; pub fn subscribe(&self) -> H264Subscription;
     pub fn request_key_frame(&self); pub fn viewers(&self) -> usize; }
 impl H264Subscription { pub fn next(&self) -> impl Future<Output = Option<H264Packet>>; pub fn next_blocking(..); }
-// RectPacket / H264Packet: Clone + AsRef<[u8]> + Deref<[u8]> (the exact bytes to write;
+// RectPacket / H264Packet: Clone + AsRef<[u8]> + Deref<[u8]> (the bytes to send;
 // Bytes::from_owner(packet) for hyper), source_timestamp(); H264Packet: key_frame(), sequence(), access_unit()
-pub mod wire { rect_header, h264_header, parse_rects, parse_h264, h264_nal_types }
+pub mod wire { rect_header, parse_rects, h264_nal_types }
 pub mod stats { pub fn totals() -> VideoStats } // counters since the start, ns
 pub mod sync { pub fn block_on(..); pub fn block_on_timeout(..) }
 pub mod synthetic { SyntheticSource } // FrameSource for tests and tools
@@ -638,8 +638,7 @@ encoder closed when the last viewer leaves, viewers ended after 3 failed
 encodes in a row.
 
 Wire bytes (unit-tested): rect records `u16 screenW, screenH, x, y; u32 len`
-then the JPEG; H.264 records `u16 w, h; u32 flags (bit 0 key); u32 len` then
-one Annex B access unit. `crates/webui/src/video/mjpeg.rs` drops the stream if one rect image exceeds
+then the JPEG. An H.264 packet is one Annex B access unit. `crates/webui/src/video/mjpeg.rs` drops the stream if one rect image exceeds
 8 MiB. At most `rects::MAX_GROUPS` (4) JPEG settings have an encode group at a time
 (each is a thread and an encoder); `/kvm/screen.mjpeg` answers 503 for a fifth.
 
@@ -686,7 +685,7 @@ Pi results of `examples/video_bench.rs` and the replay runs are in
   publisher, encoders, HTTP, agent API, web) from a recording instead of USB, on
   any port and without touching the gadget, so the web UI and API can be tested
   end to end on the Pi next to the live service, in a Linux container or on macOS.
-- Wire formats: the rect stream, H.264 frames, events and JSON bodies are
+- Wire formats: the rect stream, events and JSON bodies are
   unit-tested (`video/src/wire.rs`, `usbkvm/tests`), and the web UI uses the same Rust
   structs (`usbkvm-api`).
 - WebRTC: `usbkvm/tests/webrtc.rs` runs a str0m client against the daemon over UDP on

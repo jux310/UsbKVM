@@ -1,5 +1,5 @@
-//! The H.264 screen stream for the web UI ("video/h264+frames") on the VideoCore
-//! encoder.
+//! The H.264 screen stream for the web UI on the VideoCore encoder: the access units the
+//! WebRTC sessions send.
 //!
 //! One encoder serves every H.264 viewer: each change is encoded once (whole frames,
 //! Constrained Baseline, no B-frames, SPS/PPS in front of every IDR, VBR) and the same
@@ -8,10 +8,6 @@
 //! slows itself, and once a second while it stays still: browsers ask for a keyframe after
 //! 3 s without a frame, and the unchanged screen is a P-frame of a few hundred bytes. While
 //! the VideoCore encodes a frame, the publisher is already asked for the next one.
-//!
-//! Wire format, repeated: a 12-byte little-endian header (screen width and height as
-//! u16, flags as u32 with bit 0 = keyframe, then the access unit length as u32) followed
-//! by one Annex B access unit ([`crate::wire::h264_header`]).
 //!
 //! A joining viewer, a decode error in a browser and a viewer whose queue overflowed
 //! (4 frames) cause a forced IDR, at most one per second. Until then the viewers that joined
@@ -23,7 +19,6 @@ use crate::store::FrameStore;
 use crate::sync::{Signal, block_on_timeout, lock};
 use crate::tiles::DirtyTiles;
 use crate::v4l2::{DEFAULT_DEVICE, V4l2Encoder, V4l2Options, copy_rgb565};
-use crate::wire::{H264_HEADER_SIZE, h264_header};
 use std::collections::VecDeque;
 use std::future::{Future, poll_fn};
 use std::io;
@@ -318,7 +313,7 @@ fn encode_loop(inner: &Inner, stop: &AtomicBool) -> io::Result<()> {
             Ok((access_unit, key_frame)) => {
                 failures = 0;
                 sequence += 1;
-                H264Packet::new(access_unit, width, height, key_frame, if changed { pending_since } else { None }, sequence)
+                H264Packet::new(access_unit, key_frame, if changed { pending_since } else { None }, sequence)
             }
             Err(e) => {
                 encode_failed(inner, &mut failures, e)?;
@@ -335,7 +330,7 @@ fn encode_loop(inner: &Inner, stop: &AtomicBool) -> io::Result<()> {
         stats::add(Counter::h264_frames, 1);
         stats::add(Counter::h264_key_frames, packet.key_frame() as u64);
         stats::add_duration(Counter::h264_encode_ns, encode_end - encode_start);
-        stats::add(Counter::h264_bytes, (packet.len() - H264_HEADER_SIZE) as u64);
+        stats::add(Counter::h264_bytes, packet.len() as u64);
         if let (true, Some(since)) = (changed, pending_since) {
             stats::add_duration(Counter::h264_latency_ns, encode_end - since);
             stats::add(Counter::h264_latency_samples, 1);
@@ -359,7 +354,7 @@ pub struct H264Subscription {
 }
 
 impl H264Subscription {
-    /// The next access unit with its header; `None` when the stream ended.
+    /// The next access unit; `None` when the stream ended.
     pub fn next(&self) -> impl Future<Output = Option<H264Packet>> {
         poll_fn(|cx| {
             let mut state = lock(&self.hub.state);
@@ -403,34 +398,26 @@ impl Drop for H264Subscription {
     }
 }
 
-/// One access unit with its stream header, shared by the viewers it goes to. Cheap to
-/// clone; `AsRef<[u8]>` gives the bytes to write.
+/// One access unit (Annex B), shared by the viewers it goes to. Cheap to clone;
+/// `AsRef<[u8]>` gives the bytes to send.
 #[derive(Clone)]
 pub struct H264Packet(Arc<PacketInner>);
 
 struct PacketInner {
-    buffer: Vec<u8>,
+    access_unit: Vec<u8>,
     key_frame: bool,
     source_timestamp: Option<Instant>,
     sequence: u64,
 }
 
 impl H264Packet {
-    /// Builds a packet (header + access unit); public for tests and replay tools.
-    pub fn new(access_unit: &[u8], width: usize, height: usize, key_frame: bool, source_timestamp: Option<Instant>, sequence: u64) -> H264Packet {
-        let mut buffer = Vec::with_capacity(H264_HEADER_SIZE + access_unit.len());
-        buffer.extend_from_slice(&h264_header(width, height, key_frame, access_unit.len()));
-        buffer.extend_from_slice(access_unit);
-        H264Packet(Arc::new(PacketInner { buffer, key_frame, source_timestamp, sequence }))
-    }
-
-    /// Header and access unit, as sent.
-    pub fn bytes(&self) -> &[u8] {
-        &self.0.buffer
+    /// Public for tests and replay tools.
+    pub fn new(access_unit: &[u8], key_frame: bool, source_timestamp: Option<Instant>, sequence: u64) -> H264Packet {
+        H264Packet(Arc::new(PacketInner { access_unit: access_unit.to_vec(), key_frame, source_timestamp, sequence }))
     }
 
     pub fn access_unit(&self) -> &[u8] {
-        &self.0.buffer[H264_HEADER_SIZE..]
+        &self.0.access_unit
     }
 
     pub fn key_frame(&self) -> bool {
@@ -451,7 +438,7 @@ impl H264Packet {
 
 impl AsRef<[u8]> for H264Packet {
     fn as_ref(&self) -> &[u8] {
-        &self.0.buffer
+        &self.0.access_unit
     }
 }
 
@@ -459,21 +446,13 @@ impl Deref for H264Packet {
     type Target = [u8];
 
     fn deref(&self) -> &[u8] {
-        &self.0.buffer
+        &self.0.access_unit
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn packet_bytes() {
-        let p = H264Packet::new(&[0, 0, 0, 1, 0x65], 1280, 1024, true, None, 7);
-        assert_eq!(&p.bytes()[..12], &h264_header(1280, 1024, true, 5));
-        assert_eq!(p.access_unit(), &[0, 0, 0, 1, 0x65]);
-        assert_eq!((p.key_frame(), p.sequence()), (true, 7));
-    }
 
     // Who gets which frame, without the encoder: a joining viewer waits for an IDR,
     // P-frames skip viewers waiting for one, a full queue asks for one, and forced IDRs
@@ -490,7 +469,7 @@ mod tests {
         let join = |id| {
             lock(&inner.state).subscribers.push(Subscriber { id, queue: VecDeque::new(), waker: None, needs_key_frame: true });
         };
-        let frame = |key| H264Packet::new(&[0, 0, 0, 1], 64, 64, key, None, 0);
+        let frame = |key| H264Packet::new(&[0, 0, 0, 1], key, None, 0);
         // (needs_key_frame, queued frames) of each viewer.
         let viewers = || lock(&inner.state).subscribers.iter().map(|s| (s.needs_key_frame, s.queue.len())).collect::<Vec<_>>();
 
@@ -580,7 +559,7 @@ mod tests {
 
         assert_eq!(poll(), Poll::Pending);
         for n in 1..=3 {
-            hub.inner.deliver(H264Packet::new(&[0, 0, 0, 1], 64, 64, n == 1, None, n));
+            hub.inner.deliver(H264Packet::new(&[0, 0, 0, 1], n == 1, None, n));
         }
         assert!(woken.0.swap(false, Ordering::AcqRel));
         for n in 1..=3 {

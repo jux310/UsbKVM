@@ -59,8 +59,7 @@ The first frame after a size change costs 31-85 ms.
 
 ## H.264 to the browser
 
-One shared VideoCore encoder (records of `video/h264+frames`, 12-byte header per
-access unit, inside the daemon), Constrained Baseline, no B-frames, SPS/PPS before
+One shared VideoCore encoder inside the daemon, Constrained Baseline, no B-frames, SPS/PPS before
 every IDR, VBR 6 Mbit/s at a nominal 30 fps, frames on changes. The hub
 asks the publisher for the next frame as soon as the current one is copied
 into the encoder, so the diff runs while the VideoCore encodes (before that:

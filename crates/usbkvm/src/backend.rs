@@ -19,7 +19,7 @@ use crate::settings::EncoderSettings;
 pub type BoxFuture<T> = Pin<Box<dyn Future<Output = T> + Send + 'static>>;
 
 /// A stream of encoded packets, already in their wire format (rect packets with their
-/// 12-byte header, or H.264 frames with theirs). The stream ends when the source stops.
+/// 12-byte header, or one H.264 access unit). The stream ends when the source stops.
 pub type PacketStream = Pin<Box<dyn Stream<Item = Bytes> + Send + 'static>>;
 
 /// Receives `(pixels, width, height, seq)` of the published frame, see [`Screen::with_frame`].
@@ -87,12 +87,11 @@ pub trait Video: Send + Sync + 'static {
     /// Whether the hardware H.264 encoder exists.
     fn h264_available(&self) -> bool;
 
-    /// Subscribes to the `video/h264+frames` stream: 12-byte little-endian header (width and
-    /// height as u16, flags as u32 with bit 0 = keyframe, access unit length as u32) and one
-    /// Annex B access unit. The first frame a subscriber gets is an IDR.
+    /// Subscribes to the H.264 stream: each packet is one Annex B access unit. The first one a
+    /// subscriber gets is an IDR.
     fn subscribe_h264(&self) -> PacketStream;
 
-    /// The next H.264 frame is an IDR for every viewer.
+    /// Asks for an IDR soon (at most one per second), for every viewer.
     fn request_h264_keyframe(&self);
 }
 
