@@ -25,10 +25,12 @@ pub struct Req<'a> {
 /// A request to the server, marked with `UsbKVM-Web` so a 401 comes without a Basic
 /// challenge (which would open the browser's own password prompt). Once it answers 401, the
 /// lock screen shows and requests wait for the page to load again (after the password is
-/// entered), except those of the lock screen.
+/// entered), except those of the lock screen and those that finish the input: what was held when
+/// the page locked still has to be released.
 pub async fn fetch(url: &str, req: Req<'_>) -> Res<Response> {
     let lock_screen = url == "/kvm/login" || url == "/kvm/logout";
-    if crate::lock::is_locked() && !lock_screen {
+    let input = url == "/kvm/keyboard" || url == "/kvm/pointer";
+    if crate::lock::is_locked() && !lock_screen && !input {
         std::future::pending::<()>().await;
     }
     let init = RequestInit::new();

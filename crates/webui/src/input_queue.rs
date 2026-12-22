@@ -211,10 +211,17 @@ impl<E: Input> InputQueue<E> {
         }));
     }
 
-    /// Releases everything held, after the events already queued.
+    /// Releases everything held, after the events already queued. With nothing held there is
+    /// nothing to wait for, not even a request that hangs.
     pub fn release_all(self: &Rc<Self>) -> impl Future<Output = Result<(), String>> + use<E> {
         let held = self.held();
-        self.send(E::release(&held, &held))
+        let sent = (!held.is_empty()).then(|| self.send(E::release(&held, &held)));
+        async move {
+            match sent {
+                Some(sent) => sent.await,
+                None => Ok(()),
+            }
+        }
     }
 
     /// Releases everything held as the page goes: at once, in a request that outlives it.
@@ -257,6 +264,7 @@ impl<E: Input> InputQueue<E> {
 mod tests {
     use super::*;
     use crate::pointer::merge_moves;
+    use futures::FutureExt;
     use futures::executor::{LocalPool, LocalSpawner};
     use futures::task::LocalSpawnExt;
     use std::cell::Cell;
@@ -458,6 +466,16 @@ mod tests {
         assert_eq!(server.posted.borrow().last(), Some(&(vec![up(224)], true)));
         pool.run_until_stalled();
         assert!(q.held().is_empty());
+    }
+
+    #[test]
+    fn with_nothing_held_a_release_waits_for_no_request() {
+        let pool = LocalPool::new();
+        let (q, server) = mouse(&pool);
+        drop(q.send(vec![at(1, 1)]));
+        // The move is still unanswered.
+        assert_eq!(q.release_all().now_or_never(), Some(Ok(())));
+        assert_eq!(server.requests(), [[at(1, 1)]]);
     }
 
     #[test]

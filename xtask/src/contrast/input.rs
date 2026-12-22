@@ -13,6 +13,34 @@ const DEADLINE: Duration = Duration::from_secs(10);
 const CTRL: u32 = 2;
 const META: u32 = 4;
 
+const LOCK_WITH_PASSWORD: &str = "idle lock with a password while a key hangs";
+
+/// Makes the page's keyboard and mouse requests wait for `goOn()`, except those that outlive it.
+const HOLD_REQUESTS: &str = "(() => {
+  const held = new Promise(done => window.goOn = done);
+  if (window.holdRequests) return holdRequests(held);
+  const real = window.fetch;
+  let gate = held;
+  window.holdRequests = next => { gate = next; };
+  window.sentInput = [];
+  window.answeredInput = 0;
+  window.fetch = async (url, init) => {
+    if ((url === '/kvm/keyboard' || url === '/kvm/pointer') && !init.keepalive) {
+      const {keys = [], events = []} = JSON.parse(init.body);
+      sentInput.push(...keys.map(k => `${k.scanCode} ${k.isDown}`), ...events.map(e => `left ${e.left}`));
+      await gate;
+      const response = await real(url, init);
+      answeredInput++;
+      return response;
+    }
+    return real(url, init);
+  };
+})()";
+
+/// Locks the page after 2 s without input (the select offers minutes).
+const LOCK_SOON: &str = "const s = document.getElementById('idle-lock-select'); s.add(new Option('2 seconds', '2')); \
+                         s.value = '2'; s.dispatchEvent(new Event('change'))";
+
 struct Viewer<'a> {
     page: &'a Page<'a>,
     state: &'a State,
@@ -41,6 +69,8 @@ const CASES: &[Case] = &[
     Case { name: "wheel", phone: false, platform: "Win32", check: wheel },
     Case { name: "layout that failed to load", phone: false, platform: "Win32", check: layout_retry },
     Case { name: "text with Caps Lock on", phone: false, platform: "Win32", check: text_with_caps_lock },
+    Case { name: "idle lock while a mouse move hangs", phone: false, platform: "Win32", check: idle_lock_with_hung_move },
+    Case { name: LOCK_WITH_PASSWORD, phone: false, platform: "Win32", check: idle_lock_with_hung_key },
     Case { name: "full screen", phone: false, platform: "Win32", check: full_screen },
     Case { name: "phone keyboard", phone: true, platform: "Linux armv8l", check: phone_keyboard },
     Case { name: "phone shortcut with Caps Lock on", phone: true, platform: "Linux armv8l", check: phone_shortcut },
@@ -71,6 +101,9 @@ impl Viewer<'_> {
         self.page.call("Emulation.setFocusEmulationEnabled", json!({"enabled": true}))?;
         if case.name == "layout that failed to load" {
             self.state.fail_next("/kvm/kbd/kbdusx.json", 1);
+        }
+        if case.name == LOCK_WITH_PASSWORD {
+            self.state.set(true, false, false, true, false, false);
         }
         self.page.navigate(&format!("{origin}/kvm/viewer.html"))?;
         self.wait_live()?;
@@ -179,6 +212,16 @@ impl Viewer<'_> {
 
     fn insert_text(&self, text: &str) -> Result<(), String> {
         self.page.call("Input.insertText", json!({"text": text})).map(|_| ())
+    }
+
+    /// From now on no keyboard or mouse request leaves the page until [`go_on`](Self::go_on).
+    /// `sentInput` is what the page asked to send, in order.
+    fn hold_requests(&self) -> Result<(), String> {
+        self.page.evaluate(HOLD_REQUESTS).map(|_| ())
+    }
+
+    fn go_on(&self) -> Result<(), String> {
+        self.page.evaluate("goOn()").map(|_| ())
     }
 
     fn leave_window(&self) -> Result<(), String> {
@@ -303,6 +346,38 @@ fn text_with_caps_lock(v: &Viewer) -> Result<(), String> {
     v.page.wait_for("!document.getElementById('type-text-send').classList.contains('async-running')", DEADLINE)?;
     v.page.evaluate("document.getElementById('type-text').value = 'c'; document.getElementById('type-text-send').click()")?;
     v.expect_keys(&[(6, true), (6, false)])
+}
+
+/// The lock screen comes although a request has no answer.
+fn expect_idle_lock(v: &Viewer) -> Result<(), String> {
+    v.page.evaluate(LOCK_SOON)?;
+    v.page.wait_for("document.body.dataset.locked === '1'", DEADLINE)
+}
+
+fn expect_no_stream(v: &Viewer) -> Result<(), String> {
+    v.page.wait_for("fetch('/test/screen-streams').then(r => r.json()).then(n => n === 0)", DEADLINE)
+}
+
+fn idle_lock_with_hung_move(v: &Viewer) -> Result<(), String> {
+    let (x, y) = v.center("screen-canvas")?;
+    v.hold_requests()?;
+    v.mouse("mouseMoved", x, y, false)?;
+    v.page.wait_for("sentInput.length === 1", DEADLINE)?;
+    expect_idle_lock(v)?;
+    expect_no_stream(v)
+}
+
+fn idle_lock_with_hung_key(v: &Viewer) -> Result<(), String> {
+    v.key("rawKeyDown", "ControlLeft", "Control", CTRL)?;
+    v.expect_keys(&[(224, true)])?;
+    v.hold_requests()?;
+    v.key("rawKeyDown", "KeyA", "a", 0)?;
+    expect_idle_lock(v)?;
+    // The network is back: the keys are released behind the lock screen, before the session ends.
+    v.go_on()?;
+    v.expect_keys(&[(4, true), (4, false), (224, false)])?;
+    expect_no_stream(v)?;
+    v.page.wait_for("fetch('/kvm/info').then(r => r.status === 401)", DEADLINE)
 }
 
 fn full_screen(v: &Viewer) -> Result<(), String> {
