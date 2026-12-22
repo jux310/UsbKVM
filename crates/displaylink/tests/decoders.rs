@@ -3,7 +3,7 @@
 //! same points; and the recorded Windows stream gives the reference hash.
 
 use displaylink::{Device, Edid, FB_LEN, NoObserver, Observer, ParallelDecoder, ParallelStats, SequentialDecoder, SharedDevice, TransferInfo, replay};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Mutex};
 
 mod common;
 use common::*;
@@ -144,9 +144,8 @@ struct Recorder {
 }
 
 impl Observer for Recorder {
-    fn frame_sync<'a>(&self, _shared: &'a SharedDevice, device: MutexGuard<'a, Device>) -> MutexGuard<'a, Device> {
+    fn frame_sync(&self, device: &mut Device) {
         self.syncs.lock().unwrap().push((fnv(&device.framebuffer()[..WINDOW + 1024]), device.mode().width));
-        device
     }
 
     fn transfer_processed(&self, info: TransferInfo) {
@@ -408,28 +407,6 @@ fn transfer_past_the_arena_cap_is_applied_whole() {
     let (par, stats) = run_flushed(&[&load, small, &big], 3);
     assert_eq!(stats.ahead, 1, "only the small transfer is decoded ahead");
     assert!(par.framebuffer() == run(&[&load, small, &big], 0).device.framebuffer());
-}
-
-/// The publisher can wait at a frame sync (releasing the lock) and read the
-/// frame exactly there, while the decoder is paused.
-#[test]
-fn observer_can_wait_at_a_sync() {
-    struct Waiter;
-    impl Observer for Waiter {
-        fn frame_sync<'a>(&self, shared: &'a SharedDevice, device: MutexGuard<'a, Device>) -> MutexGuard<'a, Device> {
-            let (device, _) = shared.condvar().wait_timeout(device, std::time::Duration::from_millis(1)).unwrap();
-            device
-        }
-    }
-    let shared = SharedDevice::new(device());
-    let mut par = ParallelDecoder::new(shared.clone(), 2, Arc::new(Waiter));
-    let mut t = vec![0xaf, 0x60, 0, 0, 0, 1, 9];
-    t.extend([0xaf, 0x20, 0xff, 1, 0xaf, 0x60, 0, 0, 0, 1, 10]);
-    par.submit(&t);
-    par.flush();
-    drop(par);
-    let d = shared.into_inner().unwrap();
-    assert_eq!(d.framebuffer()[0], 10);
 }
 
 /// The 40 MB Windows scroll recording (set DL_RECORDING to its path):

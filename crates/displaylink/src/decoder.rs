@@ -2,44 +2,35 @@
 //! parallel decoder, under the lock the frame publisher shares.
 //!
 //! The contract with the publisher: each transfer is applied
-//! while holding the device lock; at every frame sync the decoder calls
-//! [`Observer::frame_sync`] with the lock held (the observer may wait on
-//! [`SharedDevice::condvar`], which releases it, to read the frame exactly at
-//! the sync); after each transfer, without the lock, it calls
-//! [`Observer::transfer_processed`].
+//! while holding the device lock; at every frame sync the decoder lends the
+//! locked device to [`Observer::frame_sync`] and goes on when it returns, so
+//! the observer reads the frame exactly at the sync; after each transfer,
+//! without the lock, it calls [`Observer::transfer_processed`].
 
 use crate::device::Device;
 use crate::sync::{ends_with_frame_sync, only_frame_sync};
 use dldecode::par::{Applied, Commit, MAX_CARRY, Op, Par, Sink, TableSlot};
 use std::sync::mpsc;
-use std::sync::{Arc, Condvar, Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Instant;
 
 /// The device behind the lock the decoder and the publisher share.
-pub struct SharedDevice {
-    device: Mutex<Device>,
-    cond: Condvar,
-}
+pub struct SharedDevice(Mutex<Device>);
 
 impl SharedDevice {
     pub fn new(device: Device) -> Arc<Self> {
-        Arc::new(SharedDevice { device: Mutex::new(device), cond: Condvar::new() })
+        Arc::new(SharedDevice(Mutex::new(device)))
     }
 
     /// Locks the device. A panic while it was held does not poison it for
     /// the others (the device state is still consistent between commands).
     pub fn lock(&self) -> MutexGuard<'_, Device> {
-        self.device.lock().unwrap_or_else(|e| e.into_inner())
-    }
-
-    /// For waiting with the device guard (releases the lock while waiting).
-    pub fn condvar(&self) -> &Condvar {
-        &self.cond
+        self.0.lock().unwrap_or_else(|e| e.into_inner())
     }
 
     /// Unwraps the device once no decoder holds it.
     pub fn into_inner(self: Arc<Self>) -> Option<Device> {
-        Arc::into_inner(self).map(|s| s.device.into_inner().unwrap_or_else(|e| e.into_inner()))
+        Arc::into_inner(self).map(|s| s.0.into_inner().unwrap_or_else(|e| e.into_inner()))
     }
 }
 
@@ -55,8 +46,7 @@ pub struct TransferInfo {
     /// Decoded ahead by a parallel worker (false for sequential decoding and
     /// for transfers the commit thread had to process whole).
     pub ahead: bool,
-    /// Time spent applying it while holding the lock (including any wait in
-    /// [`Observer::frame_sync`]).
+    /// Time spent applying it while holding the lock ([`Observer::frame_sync`] included).
     pub apply_ns: u64,
     /// Parallel worker time spent on it (0 when sequential).
     pub decode_ns: u64,
@@ -65,11 +55,9 @@ pub struct TransferInfo {
 /// What the publisher plugs into the decoder.
 pub trait Observer: Send + Sync {
     /// On the decoding thread, holding the lock, right after a frame sync
-    /// (register 0xff set non-zero). May wait on `shared.condvar()` with the
-    /// guard; must return it.
-    fn frame_sync<'a>(&self, shared: &'a SharedDevice, device: MutexGuard<'a, Device>) -> MutexGuard<'a, Device> {
-        let _ = shared;
-        device
+    /// (register 0xff set non-zero). Decoding waits until it returns.
+    fn frame_sync(&self, device: &mut Device) {
+        let _ = device;
     }
 
     /// After each transfer has been applied, without the lock.
@@ -84,21 +72,16 @@ pub struct NoObserver;
 impl Observer for NoObserver {}
 
 /// Processes `stream` like [`Device::process`], calling the observer at
-/// every frame sync. Returns the bytes processed and the guard.
-fn process_with_syncs<'a>(
-    shared: &'a SharedDevice,
-    observer: &dyn Observer,
-    mut device: MutexGuard<'a, Device>,
-    stream: &[u8],
-) -> (usize, MutexGuard<'a, Device>) {
+/// every frame sync. Returns the bytes processed.
+fn process_with_syncs(observer: &dyn Observer, device: &mut Device, stream: &[u8]) -> usize {
     let mut done = 0;
     loop {
         let step = device.process_until_sync(&stream[done..]);
         done += step.consumed;
         if !step.sync {
-            return (done, device);
+            return done;
         }
-        device = observer.frame_sync(shared, device);
+        observer.frame_sync(device);
     }
 }
 
@@ -150,8 +133,8 @@ impl SequentialDecoder {
 
     fn apply(&mut self, stream: &[u8], bytes: usize) -> usize {
         let start = Instant::now();
-        let device = self.shared.lock();
-        let (processed, device) = process_with_syncs(&self.shared, &*self.observer, device, stream);
+        let mut device = self.shared.lock();
+        let processed = process_with_syncs(&*self.observer, &mut device, stream);
         drop(device);
         let apply_ns = start.elapsed().as_nanos() as u64;
         let applied = &stream[..if processed > 0 { processed } else { stream.len() }];
@@ -196,24 +179,21 @@ struct DeviceSink {
 impl Sink for DeviceSink {
     fn commit(&mut self, commit: Commit<'_>, applied: Applied) -> usize {
         let start = Instant::now();
-        let shared = &*self.shared;
         let observer = &*self.observer;
-        let mut device = shared.lock();
+        let mut device = self.shared.lock();
         let used = match commit {
             Commit::Ahead { data, ops, arena } => {
                 for op in ops {
                     match *op {
                         Op::Pixels { dst, off, len } => device.write_pixels(dst, &arena[off..off + len]),
-                        Op::Raw { off, len } => device = process_with_syncs(shared, observer, device, &data[off..off + len]).1,
+                        Op::Raw { off, len } => {
+                            process_with_syncs(observer, &mut device, &data[off..off + len]);
+                        }
                     }
                 }
                 data.len()
             }
-            Commit::Whole(stream) => {
-                let (used, d) = process_with_syncs(shared, observer, device, stream);
-                device = d;
-                used
-            }
+            Commit::Whole(stream) => process_with_syncs(observer, &mut device, stream),
         };
         drop(device);
         let apply_ns = start.elapsed().as_nanos() as u64;

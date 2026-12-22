@@ -6,7 +6,7 @@
 //! adapter wiring).
 
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use bytes::Bytes;
@@ -105,9 +105,8 @@ struct PublishObserver {
 }
 
 impl Observer for PublishObserver {
-    fn frame_sync<'a>(&self, _shared: &'a SharedDevice, mut device: MutexGuard<'a, Device>) -> MutexGuard<'a, Device> {
-        self.publisher.on_frame_sync(&mut View(&mut device));
-        device
+    fn frame_sync(&self, device: &mut Device) {
+        self.publisher.on_frame_sync(&mut View(device));
     }
 
     fn transfer_processed(&self, info: TransferInfo) {

@@ -200,12 +200,11 @@ pub fn only_frame_sync(transfer: &[u8]) -> bool;
 pub mod replay { pub fn transfers(recording: &[u8]) -> impl Iterator<Item = Recorded<'_>>; pub fn record(..); }
 
 // Decoding under the lock shared with the publisher.
-pub struct SharedDevice; // new(Device) -> Arc<Self>, lock() -> MutexGuard<Device>, condvar(), into_inner()
+pub struct SharedDevice; // new(Device) -> Arc<Self>, lock() -> MutexGuard<Device>, into_inner()
 pub trait Observer: Send + Sync {
     // Decoder thread, lock held, right after register 0xff was set non-zero.
-    // May wait on shared.condvar() with the guard (releases the lock) to read
-    // the frame exactly at the sync.
-    fn frame_sync<'a>(&self, shared: &'a SharedDevice, device: MutexGuard<'a, Device>) -> MutexGuard<'a, Device>;
+    // Decoding waits until it returns: the frame is exactly the one at the sync.
+    fn frame_sync(&self, device: &mut Device);
     // After each transfer, without the lock.
     fn transfer_processed(&self, info: TransferInfo); // ends_with_sync, only_sync, bytes, ahead, apply_ns, decode_ns
 }
@@ -505,7 +504,7 @@ call `publisher.on_frame_sync(&mut view)` on that thread with the lock held;
 after releasing it call `publisher.on_transfer_processed(ends_with_frame_sync,
 only_frame_sync)`. At a sync the publisher reads the device through the
 `&mut` it is lent while the decoder blocks in `on_frame_sync`, so the lock is
-never released mid-transfer (no condvar wait needed in the observer).
+never released mid-transfer.
 
 Wiring with `displaylink` in the `usbkvm` crate (local types for the orphan
 rule; `Device` and `FrameSource` are both foreign there):
@@ -534,9 +533,8 @@ impl SourceLock for DlLock {
     fn with_source(&self, f: &mut dyn FnMut(&mut dyn FrameSource)) { f(&mut View(&mut self.0.lock())) }
 }
 // displaylink::Observer for the publisher:
-fn frame_sync<'a>(&self, _: &'a SharedDevice, mut device: MutexGuard<'a, Device>) -> MutexGuard<'a, Device> {
-    self.publisher.on_frame_sync(&mut View(&mut device));
-    device
+fn frame_sync(&self, device: &mut Device) {
+    self.publisher.on_frame_sync(&mut View(device));
 }
 fn transfer_processed(&self, info: TransferInfo) {
     self.publisher.on_transfer_processed(info.ends_with_sync, info.only_sync);
