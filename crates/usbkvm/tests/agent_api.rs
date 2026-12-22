@@ -6,7 +6,9 @@ use base64::Engine as _;
 use common::*;
 use http::{Method, StatusCode};
 use serde_json::Value;
+use tokio::sync::oneshot;
 use usbkvm::backend::HidFunction;
+use usbkvm::hid::KeyScan;
 
 fn json(b: &bytes::Bytes) -> Value {
     serde_json::from_slice(b).unwrap_or_else(|e| panic!("{e}: {}", text(b)))
@@ -611,4 +613,45 @@ async fn a_client_that_leaves_during_a_report_leaves_nothing_held() {
     drop(go);
     let _ended = tokio::time::timeout(std::time::Duration::from_secs(20), s.app.agent_lock.lock()).await.expect("the release never ends");
     assert_eq!(s.hid.take(HidFunction::Keyboard), vec![vec![0, 0, 4, 0, 0, 0, 0, 0], vec![0; 8]]);
+}
+
+/// Starts a batch whose client leaves while the report held back by `hold_next_write` waits for
+/// the host, and returns once the server is done with it.
+async fn leave_during_the_report(s: &TestServer, batch: tokio::task::JoinHandle<()>, (waits, go): (oneshot::Receiver<()>, oneshot::Sender<()>)) {
+    waits.await.unwrap();
+    batch.abort();
+    // Time for the server to notice.
+    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    drop(go);
+    let _ended = tokio::time::timeout(std::time::Duration::from_secs(20), s.app.agent_lock.lock()).await.expect("the release never ends");
+}
+
+fn start_batch(s: &TestServer, body: &'static str) -> tokio::task::JoinHandle<()> {
+    let addr = s.addr();
+    tokio::spawn(async move {
+        send(addr, Method::POST, "/api/agent/v1/actions", &[("content-type", "application/json")], Some(body.as_bytes())).await;
+    })
+}
+
+#[tokio::test]
+async fn a_client_that_leaves_during_the_release_after_a_pause_leaves_nothing_held() {
+    let s = TestServer::start(&["-l", "127.0.0.1:0"]).await;
+    let batch = start_batch(&s, r#"{"actions":[{"type":"key","keys":"alt","hold_ms":5000}]}"#);
+    wait_for_reports(&s, |r| !r.is_empty()).await;
+    // The release starts with a Ctrl tap, so that Alt alone does not open the menu bar.
+    let held_back = s.hid.hold_next_write();
+    s.app.update_agents_state(|a| a.paused = true);
+    leave_during_the_report(&s, batch, held_back).await;
+    assert!(s.app.hid.held().await.is_empty());
+}
+
+#[tokio::test]
+async fn a_client_that_leaves_while_it_releases_what_another_holds_leaves_nothing_held() {
+    let s = TestServer::start(&["-l", "127.0.0.1:0"]).await;
+    // Alt, held in the web UI.
+    assert!(s.app.hid.send_keyboard(&[KeyScan::new(0xE2, true)], false).await);
+    let held_back = s.hid.hold_next_write();
+    let batch = start_batch(&s, r#"{"actions":[{"type":"key","keys":"a"}],"release_held":true}"#);
+    leave_during_the_report(&s, batch, held_back).await;
+    assert!(s.app.hid.held().await.is_empty());
 }

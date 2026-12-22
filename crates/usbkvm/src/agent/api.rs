@@ -316,7 +316,13 @@ pub async fn actions(app: Arc<App>, req: Request) -> Response {
     let held = app.hid.held().await;
     if !held.is_empty() {
         if request.release_held.unwrap_or(false) {
-            if !release_all(&app, &held).await {
+            // It may hold a Ctrl tap down when the client leaves: the guard releases again.
+            guard.armed = true;
+            guard.used_pointer = app.hid.absolute_mouse_active();
+            let released = release_all(&app, &held).await;
+            guard.armed = false;
+            guard.used_pointer = false;
+            if !released {
                 return error(
                     StatusCode::SERVICE_UNAVAILABLE,
                     AgentErrorResponse::new("releasing the held keys and buttons failed (is the USB cable attached to the host?)"),
@@ -703,8 +709,9 @@ async fn release_inputs(app: &App, used_pointer: bool) {
 impl ReleaseGuard {
     async fn release(&mut self) {
         if self.armed {
-            self.armed = false;
             release_inputs(&self.app, self.used_pointer).await;
+            // Only now: when the client leaves during the release, it is done again.
+            self.armed = false;
         }
     }
 }
