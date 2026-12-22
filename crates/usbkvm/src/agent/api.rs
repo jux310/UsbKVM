@@ -153,9 +153,31 @@ pub async fn wait(app: Arc<App>, req: Request) -> Response {
     if let Err(e) = parsed {
         return error(StatusCode::BAD_REQUEST, AgentErrorResponse::new(e.0));
     }
+    if from_earlier_run(&app, since) {
+        return error(
+            StatusCode::CONFLICT,
+            AgentErrorResponse::new(format!("frame {since} is from before the UsbKVM daemon restarted; take a new screenshot")),
+        );
+    }
 
     let (seq, changed, timed_out) = screen::wait_for_settle(app.screen.as_ref(), since, region, settle_ms, timeout_ms, true, 0).await;
-    agent_json(StatusCode::OK, &AgentWaitResponse { seq, changed, timed_out, changed_rects: changed_rects(app.screen.as_ref(), since) })
+    let (w, h) = app.screen.size();
+    agent_json(
+        StatusCode::OK,
+        &AgentWaitResponse {
+            seq,
+            changed,
+            timed_out,
+            changed_rects: changed_rects(app.screen.as_ref(), since),
+            screen: vec![w as i32, h as i32],
+            display_enabled: app.usb.display_enabled(),
+        },
+    )
+}
+
+/// Frame numbers restart with the daemon: one ahead of the current count is from before that.
+fn from_earlier_run(app: &App, seq: u32) -> bool {
+    (app.screen.seq().wrapping_sub(seq) as i32) < 0
 }
 
 #[derive(Clone)]
@@ -191,6 +213,21 @@ pub async fn actions(app: Arc<App>, req: Request) -> Response {
         Err(e) => return error(StatusCode::BAD_REQUEST, AgentErrorResponse::new(format!("invalid JSON: {e}"))),
     };
 
+    // The lock is held until the response is built, so the frames and changes a batch reports
+    // are its own and the web UI's badge follows one batch at a time. It is taken before
+    // planning: Caps Lock and the screen size can change while a batch waits for its turn.
+    let lock = app.agent_lock.clone().lock_owned().await;
+    // Undo held keys and buttons if the batch fails or the client goes away mid-batch, and
+    // tell the web UI when the batch ends.
+    let mut guard = ReleaseGuard { app: app.clone(), armed: false, used_pointer: false, lock: Some(lock) };
+
+    // Checked under the lock: a batch queued behind another one must not run once paused.
+    if app.agents_state().paused {
+        return error(StatusCode::LOCKED, AgentErrorResponse::new("agents are paused from the web UI"));
+    }
+
+    // Publish what the host sent before the actions, so it is not taken for their effect.
+    app.flush_frame().await;
     let (w, h) = app.screen.size();
     let mut plan = Plan {
         scale: 1.0,
@@ -272,20 +309,6 @@ pub async fn actions(app: Arc<App>, req: Request) -> Response {
         return error(StatusCode::CONFLICT, AgentErrorResponse::new("the absolute mouse is not the active pointer device; select it in the web UI first"));
     }
 
-    // The lock is held until the response is built, so the frames and changes a batch reports
-    // are its own and the web UI's badge follows one batch at a time.
-    let lock = app.agent_lock.clone().lock_owned().await;
-    // Undo held keys and buttons if the batch fails or the client goes away mid-batch, and
-    // tell the web UI when the batch ends.
-    let mut guard = ReleaseGuard { app: app.clone(), armed: false, used_pointer: false, lock: Some(lock) };
-
-    // Checked under the lock: a batch queued behind another one must not run once paused.
-    if app.agents_state().paused {
-        return error(StatusCode::LOCKED, AgentErrorResponse::new("agents are paused from the web UI"));
-    }
-
-    // Publish what the host sent before the actions, so it is not taken for their effect.
-    app.flush_frame().await;
     if let Some(refused) = check_unchanged(&app, &expect_unchanged, "nothing was sent") {
         return refused;
     }
@@ -422,6 +445,8 @@ pub async fn actions(app: Arc<App>, req: Request) -> Response {
                 if let Some(watch) = after.watch_region {
                     rects.retain(|r| overlaps(r, watch));
                 }
+                // The size now: the actions may have switched the screen mode.
+                let (w, h) = app.screen.size();
                 if let Some(crop) = crop_for_changes(&rects, w as i32, h as i32) {
                     options.region = Some(crop);
                 }
@@ -456,6 +481,7 @@ pub async fn actions(app: Arc<App>, req: Request) -> Response {
             seq_before,
             seq: app.screen.seq(),
             changed_rects: changed_rects(app.screen.as_ref(), seq_before),
+            display_enabled: app.usb.display_enabled(),
             changed: settle.map(|s| s.0),
             timed_out: settle.map(|s| s.1),
             untypeable: (!plan.untypeable.is_empty()).then_some(plan.untypeable),
@@ -469,9 +495,8 @@ pub async fn actions(app: Arc<App>, req: Request) -> Response {
 /// restart: unknown, so refused too.
 fn check_unchanged(app: &App, expect: &Option<(u32, Option<AgentRect>, Option<String>)>, sent: &str) -> Option<Response> {
     let (since, region, instance) = expect.as_ref()?;
-    let current = app.screen.seq();
     let other_instance = instance.as_deref().is_some_and(|i| i != app.instance);
-    if other_instance || (current.wrapping_sub(*since) as i32) < 0 || app.screen.change_since(*since, region.map(to_rect)).changed {
+    if other_instance || from_earlier_run(app, *since) || app.screen.change_since(*since, region.map(to_rect)).changed {
         return Some(error(StatusCode::CONFLICT, AgentErrorResponse::new(format!("the screen changed after frame {since}; take a new screenshot ({sent})"))));
     }
     None

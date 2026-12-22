@@ -404,6 +404,10 @@ pub struct AgentWaitResponse {
     /// Up to 8 [x, y, width, height] rectangles (screen pixels, 32-pixel tiles) covering
     /// what changed after `since`; null when that is too long ago to know.
     pub changed_rects: Option<Vec<Vec<i32>>>,
+    /// [width, height] of the screen now.
+    pub screen: Vec<i32>,
+    /// `false`: the host is not using the display, so an unchanged screen says nothing about it.
+    pub display_enabled: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
@@ -416,6 +420,9 @@ pub struct AgentActionsResponse {
     /// Up to 8 [x, y, width, height] rectangles covering what changed after `seq_before`;
     /// null when unknown (too many updates since).
     pub changed_rects: Option<Vec<Vec<i32>>>,
+    /// `false`: the host is not using the display, so its screen does not show what the
+    /// actions did.
+    pub display_enabled: bool,
     /// With `screenshot_after`: whether the screen changed, and whether the wait gave up.
     #[serde(skip_serializing_if = "Option::is_none", default)]
     pub changed: Option<bool>,
