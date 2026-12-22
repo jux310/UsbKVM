@@ -202,6 +202,24 @@ impl Page<'_> {
         std::fs::write(path, png).map_err(|e| format!("{}: {e}", path.display()))
     }
 
+    /// Runs `script` in every page loaded in this tab from now on, before its own scripts.
+    pub fn run_first(&self, script: &str) -> Result<(), String> {
+        self.call("Page.enable", json!({}))?;
+        self.call("Page.addScriptToEvaluateOnNewDocument", json!({"source": script})).map(|_| ())
+    }
+
+    /// Hides this tab behind a new one of the same window.
+    pub fn hide(&self) -> Result<(), String> {
+        let other = self.browser.call("Target.createTarget", json!({"url": "about:blank", "browserContextId": self.context}), None)?;
+        self.browser.call("Target.activateTarget", json!({"targetId": other["targetId"]}), None)?;
+        self.wait_for("document.hidden", Duration::from_secs(5))
+    }
+
+    pub fn show(&self) -> Result<(), String> {
+        self.browser.call("Target.activateTarget", json!({"targetId": self.target}), None)?;
+        self.wait_for("!document.hidden", Duration::from_secs(5))
+    }
+
     pub fn close(self) {
         let _ = self.browser.call("Target.closeTarget", json!({"targetId": self.target}), None);
         let _ = self.browser.call("Target.disposeBrowserContext", json!({"browserContextId": self.context}), None);
