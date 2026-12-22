@@ -360,8 +360,9 @@ the UDC is configured, the display enabled, the absolute mouse active and the ho
 DisplayLink driver is Windows' (`Usb::host_driver`: EDID reads at `wIndex` 0x10a1 or the
 second encryption key, which Linux's `udl` and `udlfb` never use; reset when the host
 unbinds the function, so not known after a restart in place until the host reads the EDID
-again), it waits 8 s after the display is enabled or resized, until the frame has been still for a second (a screen saver or a
-video would change the screen near the points anyway), then moves the
+again), it asks for the screen to be published every second (with no viewer nobody else does), waits 8 s after the display is enabled or resized, until the frame has been still for a second (a screen saver or a
+video would change the screen near the points anyway) and until no agent batch runs and no key
+or button is held, then moves the
 pointer to two points of the desktop's area and looks for the cursor there. A probe after
 which more than a quarter of the screen changed (a screen saver ending at the move) tells
 nothing and is repeated 8 s later, at most ten times. When the cursor does not show, Windows

@@ -18,7 +18,9 @@
 //! once per connection, not three times: if the menu did not open, Enter would reach the
 //! password box, and a sign-in lockout policy counts failed attempts. The check also waits
 //! until the screen has been still for a second: on a moving screen (a screen saver, a video)
-//! changes near the probe points say nothing about the cursor.
+//! changes near the probe points say nothing about the cursor. And it stays out of the way of
+//! others: it is put off while an agent's batch runs or a key or button is held, which would
+//! drag things to the probe points or change the keys of the switch.
 
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -26,6 +28,7 @@ use std::time::{Duration, Instant};
 use crate::agent::keys;
 use crate::app::App;
 use crate::backend::{Rect, UdcState};
+use crate::content::is_black;
 use crate::hid::{KeyScan, PointerEvent, buttons};
 use crate::logger;
 
@@ -92,6 +95,8 @@ pub async fn supervise(app: Arc<App>, timing: Timing) {
             continue;
         }
         let s = session.get_or_insert_with(|| Session::new(timing.settle));
+        // The screen is published only when someone asks, and with no viewer nobody else does.
+        app.flush_frame().await;
         // The display off (a switch turns it off and on), or a new size: check again once
         // Windows settled, with the switches this connection already made.
         let size = shown_size(&app);
@@ -104,9 +109,13 @@ pub async fn supervise(app: Arc<App>, timing: Timing) {
         if size.is_none() || s.done || Instant::now() < s.next || !quiet(&app, timing.quiet) {
             continue;
         }
-        let black = frame_black(&app);
-        // Not between the steps of an agent's batch.
-        let _batch = app.agent_lock.lock().await;
+        // Not between the steps of an agent's batch. Looked at again at the next tick instead of
+        // waiting: a batch takes up to a minute, and the screen may be another one after it.
+        let Ok(_batch) = app.agent_lock.try_lock() else { continue };
+        if app.hid.try_held().is_none_or(|held| !held.is_empty()) {
+            continue;
+        }
+        let black = frame_black(&app).await;
         let probed = probe(&app, timing).await;
         if probed == Probe::Shown {
             if s.switches > 0 {
@@ -169,10 +178,15 @@ fn quiet(app: &App, quiet: Duration) -> bool {
     !latest.changed || latest.last_change.elapsed() >= quiet
 }
 
-fn frame_black(app: &App) -> bool {
-    let mut black = true;
-    app.screen.with_frame(&mut |pixels, _, _, _| black = pixels.iter().all(|&p| p == 0));
-    black
+async fn frame_black(app: &App) -> bool {
+    let screen = app.screen.clone();
+    let look = move || {
+        let mut black = true;
+        screen.with_frame(&mut |pixels, _, _, _| black = is_black(pixels));
+        black
+    };
+    // Off the async threads: the publisher may hold the frame lock.
+    tokio::task::spawn_blocking(look).await.expect("frame check panicked")
 }
 
 /// What a probe saw.
@@ -187,12 +201,14 @@ pub enum Probe {
 }
 
 /// Moves the pointer to two points of the desktop's area and tells whether the screen changed
-/// around each (the host draws its cursor there only when UsbKVM shows the main screen). Both
-/// moves always happen, so the pointer ends at the second point and the next probe's first
-/// move is a real one (a move to where the pointer already is sends nothing).
+/// around each (the host draws its cursor there only when UsbKVM shows the main screen). It
+/// starts with the point the pointer is not at: a move to where it already is changes nothing.
 pub async fn probe(app: &App, timing: Timing) -> Probe {
     let area = app.hid.content_area().await;
-    let points = [(area.x + area.width / 4, area.y + area.height / 4), (area.x + area.width * 3 / 4, area.y + area.height * 3 / 4)];
+    let mut points = [(area.x + area.width / 4, area.y + area.height / 4), (area.x + area.width * 3 / 4, area.y + area.height * 3 / 4)];
+    if app.hid.pointer_at((points[0].0 as i16, points[0].1 as i16)).await {
+        points.reverse();
+    }
     let (width, height) = app.screen.size();
     let mut result = Probe::Shown;
     for (x, y) in points {

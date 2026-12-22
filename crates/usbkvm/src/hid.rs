@@ -412,6 +412,13 @@ impl HidController {
         blocking(move || content.scan()).await
     }
 
+    /// Whether the last absolute report was at this screen position: a move there sends nothing.
+    pub async fn pointer_at(&self, position: (i16, i16)) -> bool {
+        let to = absolute_position(position, self.content_area().await);
+        let last = self.state.lock().await.absolute;
+        last.id == ABSOLUTE_REPORT_ID && (last.x, last.y) == to
+    }
+
     pub fn absolute_mouse_active(&self) -> bool {
         self.device.absolute_mouse_active()
     }
