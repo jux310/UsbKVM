@@ -42,18 +42,27 @@ pub fn wrap256(v: u8) -> usize {
     if v == 0 { 256 } else { v as usize }
 }
 
+/// A 24-bit address of the stream.
+#[inline(always)]
+pub fn u24be(s: &[u8]) -> usize {
+    ((s[0] as usize) << 16) | ((s[1] as usize) << 8) | s[2] as usize
+}
+
 /// Comp16 nibble entry: colors produced by 4 input bits (prefix sums from the
-/// start of the nibble, the rest filled with the total), count, total delta,
-/// and the index of the next nibble's row.
+/// start of the nibble, the rest filled with the total), the byte offset of
+/// the next nibble's row, and (bytes of pixels << 16) | total delta. Two
+/// 8-byte loads read it, and nothing in it needs scaling: the walk is a chain
+/// of dependent loads, which an in-order core waits for.
 #[derive(Clone, Copy, Default)]
 #[repr(C, align(16))]
 struct Nib16 {
     c: [u16; 4],
     next: u32,
-    delta: u16,
-    n: u8,
-    _pad: u8,
+    step: u32,
 }
+
+/// Bytes of a node's row (16 entries).
+const ROW16: usize = 16 * size_of::<Nib16>();
 
 pub struct Tables {
     nib16: Vec<Nib16>,
@@ -76,7 +85,7 @@ impl Tables {
             for v in 0..16u32 {
                 let mut c = [0u16; 4];
                 let (n, next, delta) = walk(table, &mut c, state, 8, v, 4);
-                nib16[state * 16 + v as usize] = Nib16 { c, next: next as u32 * 16, delta, n: n as u8, _pad: 0 };
+                nib16[state * 16 + v as usize] = Nib16 { c, next: (next * ROW16) as u32, step: (n as u32 * 2) << 16 | delta as u32 };
                 let mut c8 = [0u16; 4];
                 let (n8, next8, _) = walk(table, &mut c8, state, 0, v, 4);
                 nib8count[state * 16 + v as usize] = ((next8 as u32 * 16) << 3) | n8 as u32;
@@ -136,86 +145,81 @@ unsafe fn store4(dst: *mut u8, c: &[u16; 4], acc: u16) {
     }
 }
 
+/// Walks a WriteComp16 command from its first compressed byte (`s[4]`) until
+/// `len` bytes of pixels are at `out`. Returns the bytes of `s` consumed, or 0
+/// if it ends first.
+///
+/// # Safety
+/// `s` must hold at least 5 bytes, `out` must be valid for `len + 16` bytes.
+#[inline(always)]
+unsafe fn walk16(t: &Tables, s: &[u8], out: *mut u8, len: usize) -> usize {
+    unsafe {
+        let tab = t.nib16.as_ptr() as *const u8;
+        let end = out.add(len);
+        let mut o = out;
+        let mut p = 4usize;
+        let mut row = 8 * ROW16;
+        let mut acc = 0u32;
+        // `entry` is the byte offset in the row.
+        let mut nibble = |entry: usize| {
+            let e = &*(tab.add(entry).add(row) as *const Nib16);
+            // Before the store, which could alias the table for all the compiler knows:
+            // the next address waits for this load.
+            let (next, step) = (e.next, e.step);
+            store4(o, &e.c, acc as u16);
+            o = o.add((step >> 16) as usize);
+            // The bytes in the upper half do not matter: only the low half is used.
+            acc = acc.wrapping_add(step);
+            row = next as usize;
+            o
+        };
+        loop {
+            let b = *s.get_unchecked(p) as usize;
+            p += 1;
+            nibble((b & 15) << 4);
+            let o = nibble(b & 0xf0);
+            if o >= end || p >= s.len() {
+                return if o < end { 0 } else { p };
+            }
+        }
+    }
+}
+
 /// One WriteComp16 command. `s` starts after the header. Returns bytes
 /// consumed or 0 if the command needs more data.
 ///
 /// # Safety
 /// `fb` must cover the 24-bit address range plus 512 pixels plus 16 bytes.
 pub unsafe fn comp16(t: &Tables, s: &[u8], fb: *mut u8) -> usize {
+    if s.len() < 5 {
+        return 0;
+    }
+    let len = wrap256(s[3]) * 2;
     unsafe {
-        let end = s.len();
-        if end < 5 {
-            return 0;
-        }
-        let mut fbp = ((s[0] as usize) << 16) | ((s[1] as usize) << 8) | s[2] as usize;
-        let endb = fbp + wrap256(s[3]) * 2;
-        let mut p = 4usize;
-        let mut row = 8 * 16usize;
-        let mut acc: u16 = 0;
-        let tab = t.nib16.as_ptr();
-        let sp = s.as_ptr();
-        let guard = (fb.add(endb) as *const [u8; 16]).read_unaligned();
-        loop {
-            let b = *sp.add(p) as usize;
-            p += 1;
-            let e0 = &*tab.add(row + (b & 15));
-            store4(fb.add(fbp), &e0.c, acc);
-            fbp += e0.n as usize * 2;
-            acc = acc.wrapping_add(e0.delta);
-            let e1 = &*tab.add(e0.next as usize + (b >> 4));
-            store4(fb.add(fbp), &e1.c, acc);
-            fbp += e1.n as usize * 2;
-            acc = acc.wrapping_add(e1.delta);
-            row = e1.next as usize;
-            if fbp >= endb || p >= end {
-                break;
-            }
-        }
-        (fb.add(endb) as *mut [u8; 16]).write_unaligned(guard);
-        if fbp < endb { 0 } else { p }
+        let out = fb.add(u24be(s));
+        let past_end = out.add(len) as *mut [u8; 16];
+        let guard = past_end.read_unaligned();
+        let used = walk16(t, s, out, len);
+        past_end.write_unaligned(guard);
+        used
     }
 }
 
 /// Decodes one WriteComp16 command into `out` instead of the framebuffer
 /// (for parallel decoding: workers fill private buffers, one thread copies
 /// them in order). Returns (bytes consumed, target address, pixel bytes);
-/// consumed is 0 if the command is incomplete. `out` needs the command's
-/// pixel bytes plus 16 bytes of slack.
+/// consumed is 0 if the command is incomplete. The up to 16 bytes after the
+/// pixels are scratch.
 ///
 /// # Safety
 /// `out` must be valid for 512 + 16 bytes.
 pub unsafe fn comp16_into(t: &Tables, s: &[u8], out: *mut u8) -> (usize, usize, usize) {
-    unsafe {
-        let end = s.len();
-        if end < 5 {
-            return (0, 0, 0);
-        }
-        let addr = ((s[0] as usize) << 16) | ((s[1] as usize) << 8) | s[2] as usize;
-        let endb = wrap256(s[3]) * 2;
-        let mut o = 0usize;
-        let mut p = 4usize;
-        let mut row = 8 * 16usize;
-        let mut acc: u16 = 0;
-        let tab = t.nib16.as_ptr();
-        let sp = s.as_ptr();
-        loop {
-            let b = *sp.add(p) as usize;
-            p += 1;
-            let e0 = &*tab.add(row + (b & 15));
-            store4(out.add(o), &e0.c, acc);
-            o += e0.n as usize * 2;
-            acc = acc.wrapping_add(e0.delta);
-            let e1 = &*tab.add(e0.next as usize + (b >> 4));
-            store4(out.add(o), &e1.c, acc);
-            o += e1.n as usize * 2;
-            acc = acc.wrapping_add(e1.delta);
-            row = e1.next as usize;
-            if o >= endb || p >= end {
-                break;
-            }
-        }
-        if o < endb { (0, addr, 0) } else { (p, addr, endb) }
+    if s.len() < 5 {
+        return (0, 0, 0);
     }
+    let len = wrap256(s[3]) * 2;
+    let used = unsafe { walk16(t, s, out, len) };
+    (used, u24be(s), len)
 }
 
 /// Length of one WriteComp8 command (`s` starts after the header) without
