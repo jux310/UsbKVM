@@ -241,6 +241,8 @@ fn decode_transfer(s: &[u8], t: Option<&Tables>, table_version: u64) -> Decoded 
 pub struct Applied {
     /// Decoded ahead by a worker; false if it went to the sink whole.
     pub ahead: bool,
+    /// Bytes of the transfer (without the carried ones).
+    pub bytes: usize,
     /// Worker time spent on it (also when the result was discarded).
     pub decode_ns: u64,
 }
@@ -368,7 +370,7 @@ impl Par {
                 };
                 let current = sh.tables.0.read().unwrap().0;
                 let ahead = carry.is_empty() && decoded.ok && decoded.table_version == current;
-                let applied = Applied { ahead, decode_ns: decoded.decode_ns };
+                let applied = Applied { ahead, bytes: data.len(), decode_ns: decoded.decode_ns };
                 if ahead {
                     sink.commit(Commit::Ahead { data: &data, ops: &decoded.ops, arena: &decoded.arena }, applied);
                 } else {

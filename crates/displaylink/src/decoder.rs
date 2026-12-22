@@ -7,10 +7,9 @@
 //! the observer reads the frame exactly at the sync; after each transfer,
 //! without the lock, it calls [`Observer::transfer_processed`].
 
-use crate::device::Device;
+use crate::device::{Device, Mode};
 use crate::sync::{ends_with_frame_sync, only_frame_sync};
 use dldecode::par::{Applied, Commit, MAX_CARRY, Op, Par, Sink, TableSlot};
-use std::sync::mpsc;
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Instant;
 
@@ -37,9 +36,11 @@ impl SharedDevice {
 /// How a transfer was applied, passed to [`Observer::transfer_processed`].
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct TransferInfo {
-    /// The transfer ended with a frame sync ([`ends_with_frame_sync`]), so the frame is complete.
+    /// The last command applied was a frame sync ([`ends_with_frame_sync`]), so the frame is
+    /// complete.
     pub ends_with_sync: bool,
-    /// The transfer only carried frame syncs ([`only_frame_sync`]): no pixels changed.
+    /// The transfer (with any bytes carried into it) only held frame syncs
+    /// ([`only_frame_sync`]) and applied no other mode: nothing changed on screen.
     pub only_sync: bool,
     /// Bytes received (the transfer, without carried bytes).
     pub bytes: usize,
@@ -85,6 +86,14 @@ fn process_with_syncs(observer: &dyn Observer, device: &mut Device, stream: &[u8
     }
 }
 
+/// The two sync flags of [`TransferInfo`] for `stream`, of which `processed` bytes were
+/// applied to a device that had `old_mode` before and has `mode` now.
+fn sync_flags(stream: &[u8], processed: usize, old_mode: Mode, mode: Mode) -> (bool, bool) {
+    // Only what was applied can end a frame: the data of an unfinished command may look like
+    // a sync. All of it counts as drawing: an unfinished command may have drawn a part.
+    (ends_with_frame_sync(&stream[..processed]), mode == old_mode && only_frame_sync(stream))
+}
+
 /// Sequential decoding on the receiving thread (no workers): bytes the last
 /// command left unprocessed (also a whole transfer that holds only the start
 /// of a command) are put in front of the next transfer, up to dldecode's
@@ -113,8 +122,12 @@ impl SequentialDecoder {
         self.carry.clone()
     }
 
-    /// Decodes one transfer (copying it once when bytes are carried).
+    /// Decodes one transfer (copying it once when bytes are carried). Empty transfers are
+    /// ignored.
     pub fn submit(&mut self, transfer: &[u8]) {
+        if transfer.is_empty() {
+            return;
+        }
         if self.carry.is_empty() {
             let stream = transfer;
             let processed = self.apply(stream, transfer.len());
@@ -134,18 +147,13 @@ impl SequentialDecoder {
     fn apply(&mut self, stream: &[u8], bytes: usize) -> usize {
         let start = Instant::now();
         let mut device = self.shared.lock();
+        let old_mode = device.mode();
         let processed = process_with_syncs(&*self.observer, &mut device, stream);
+        let mode = device.mode();
         drop(device);
         let apply_ns = start.elapsed().as_nanos() as u64;
-        let applied = &stream[..if processed > 0 { processed } else { stream.len() }];
-        self.observer.transfer_processed(TransferInfo {
-            ends_with_sync: ends_with_frame_sync(applied),
-            only_sync: only_frame_sync(applied),
-            bytes,
-            ahead: false,
-            apply_ns,
-            decode_ns: 0,
-        });
+        let (ends_with_sync, only_sync) = sync_flags(stream, processed, old_mode, mode);
+        self.observer.transfer_processed(TransferInfo { ends_with_sync, only_sync, bytes, ahead: false, apply_ns, decode_ns: 0 });
         processed
     }
 
@@ -172,7 +180,6 @@ pub struct ParallelStats {
 struct DeviceSink {
     shared: Arc<SharedDevice>,
     observer: Arc<dyn Observer>,
-    flags: mpsc::Receiver<(bool, bool, usize)>,
     stats: Arc<Mutex<ParallelStats>>,
 }
 
@@ -181,7 +188,8 @@ impl Sink for DeviceSink {
         let start = Instant::now();
         let observer = &*self.observer;
         let mut device = self.shared.lock();
-        let used = match commit {
+        let old_mode = device.mode();
+        let (stream, processed) = match commit {
             Commit::Ahead { data, ops, arena } => {
                 for op in ops {
                     match *op {
@@ -191,10 +199,11 @@ impl Sink for DeviceSink {
                         }
                     }
                 }
-                data.len()
+                (data, data.len())
             }
-            Commit::Whole(stream) => process_with_syncs(observer, &mut device, stream),
+            Commit::Whole(stream) => (stream, process_with_syncs(observer, &mut device, stream)),
         };
+        let mode = device.mode();
         drop(device);
         let apply_ns = start.elapsed().as_nanos() as u64;
         {
@@ -205,9 +214,10 @@ impl Sink for DeviceSink {
                 s.sequential += 1;
             }
         }
-        let (ends_with_sync, only_sync, bytes) = self.flags.try_recv().unwrap_or_default();
-        observer.transfer_processed(TransferInfo { ends_with_sync, only_sync, bytes, ahead: applied.ahead, apply_ns, decode_ns: applied.decode_ns });
-        used
+        let (ends_with_sync, only_sync) = sync_flags(stream, processed, old_mode, mode);
+        let Applied { ahead, bytes, decode_ns } = applied;
+        observer.transfer_processed(TransferInfo { ends_with_sync, only_sync, bytes, ahead, apply_ns, decode_ns });
+        processed
     }
 }
 
@@ -224,12 +234,7 @@ pub struct ParallelDecoder {
     par: Option<Par>,
     shared: Arc<SharedDevice>,
     slot: Arc<TableSlot>,
-    flags: mpsc::Sender<(bool, bool, usize)>,
     stats: Arc<Mutex<ParallelStats>>,
-    /// The previous transfer ended on a frame sync, so nothing of it is carried into the
-    /// next one: only then can a transfer of syncs and zeros be called sync-only (zeros
-    /// may otherwise end a carried pixel write).
-    previous_ended_with_sync: bool,
 }
 
 impl ParallelDecoder {
@@ -241,11 +246,10 @@ impl ParallelDecoder {
         assert!(workers > 0);
         let slot: Arc<TableSlot> = Default::default();
         shared.lock().attach_table_slot(slot.clone());
-        let (tx, rx) = mpsc::channel();
         let stats: Arc<Mutex<ParallelStats>> = Default::default();
-        let sink = DeviceSink { shared: shared.clone(), observer, flags: rx, stats: stats.clone() };
+        let sink = DeviceSink { shared: shared.clone(), observer, stats: stats.clone() };
         let par = Par::with_sink(workers, slot.clone(), Box::new(sink));
-        ParallelDecoder { par: Some(par), shared, slot, flags: tx, stats, previous_ended_with_sync: true }
+        ParallelDecoder { par: Some(par), shared, slot, stats }
     }
 
     /// Queues a transfer (copied). Blocks only while twice as many transfers
@@ -254,10 +258,6 @@ impl ParallelDecoder {
         if transfer.is_empty() {
             return;
         }
-        let ends_with_sync = ends_with_frame_sync(transfer);
-        let only_sync = self.previous_ended_with_sync && only_frame_sync(transfer);
-        self.previous_ended_with_sync = ends_with_sync;
-        let _ = self.flags.send((ends_with_sync, only_sync, transfer.len()));
         if let Some(par) = &self.par {
             par.submit(transfer);
         }

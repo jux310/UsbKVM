@@ -589,8 +589,10 @@ from `written()`, with a full compare on `Written::All`, when more than half
 of the plane was written, with `always_full_diff`, and after a resize.
 `flush` also waits for a publish already running, so a screenshot shows the
 newest change.
-The decoder reports both flags with `displaylink::ends_with_frame_sync` and
-`only_frame_sync`.
+The decoder sets both flags once a transfer is applied, with
+`displaylink::ends_with_frame_sync` on what was applied and `only_frame_sync` on
+the whole stream (with any bytes carried into it); a sync that applies another
+mode is not sync-only.
 
 ### Encoders, streams and wire formats
 

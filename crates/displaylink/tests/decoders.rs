@@ -153,32 +153,79 @@ impl Observer for Recorder {
     }
 }
 
+/// The decoder with `workers` threads, sequential with 0.
+enum Decoder {
+    Sequential(SequentialDecoder),
+    Parallel(ParallelDecoder),
+}
+
+impl Decoder {
+    fn new(shared: &Arc<SharedDevice>, workers: usize, observer: Arc<dyn Observer>) -> Decoder {
+        match workers {
+            0 => Decoder::Sequential(SequentialDecoder::new(shared.clone(), observer)),
+            _ => Decoder::Parallel(ParallelDecoder::new(shared.clone(), workers, observer)),
+        }
+    }
+
+    fn submit(&mut self, transfer: &[u8]) {
+        match self {
+            Decoder::Sequential(d) => d.submit(transfer),
+            Decoder::Parallel(d) => d.submit(transfer),
+        }
+    }
+
+    /// The unfinished command left once everything submitted has been applied.
+    fn carry(&self) -> Vec<u8> {
+        match self {
+            Decoder::Sequential(d) => d.carry(),
+            Decoder::Parallel(d) => {
+                d.flush();
+                d.carry()
+            }
+        }
+    }
+}
+
 struct Outcome {
     device: Device,
     syncs: Vec<(u64, u32)>,
     transfers: Vec<TransferInfo>,
+    carry: Vec<u8>,
 }
 
+/// What a decoder reports of each transfer besides how it was decoded.
+fn flags(transfers: &[TransferInfo]) -> Vec<(bool, bool, usize)> {
+    transfers.iter().map(|t| (t.ends_with_sync, t.only_sync, t.bytes)).collect()
+}
+
+/// The registers of a mode, written under the register lock, then a sync alone.
+fn mode_set(width: u16, height: u16) -> Vec<u8> {
+    let ([w1, w0], [h1, h0]) = (width.to_be_bytes(), height.to_be_bytes());
+    [(0xff, 0), (0x0f, w1), (0x10, w0), (0x17, h1), (0x18, h0), (0xff, 1)].iter().flat_map(|&(a, v)| [0xaf, 0x20, a, v]).collect()
+}
+
+/// Decodes `transfers`, which must leave no unfinished command.
 fn run(transfers: &[&[u8]], workers: usize) -> Outcome {
+    let o = run_all(transfers, workers);
+    assert_eq!(o.carry, []);
+    o
+}
+
+fn run_all(transfers: &[&[u8]], workers: usize) -> Outcome {
     let shared = SharedDevice::new(device());
     let rec = Arc::new(Recorder::default());
-    if workers == 0 {
-        let mut dec = SequentialDecoder::new(shared.clone(), rec.clone());
-        for t in transfers {
-            dec.submit(t);
-        }
-        assert_eq!(dec.carried(), 0);
-    } else {
-        let mut par = ParallelDecoder::new(shared.clone(), workers, rec.clone());
-        for t in transfers {
-            par.submit(t);
-        }
-        par.flush();
+    let mut dec = Decoder::new(&shared, workers, rec.clone());
+    for t in transfers {
+        dec.submit(t);
+    }
+    let carry = dec.carry();
+    if let Decoder::Parallel(par) = &dec {
         let st = par.stats();
         assert_eq!(st.ahead + st.sequential, transfers.len() as u64);
     }
+    drop(dec);
     let rec = Arc::into_inner(rec).unwrap();
-    Outcome { device: shared.into_inner().unwrap(), syncs: rec.syncs.into_inner().unwrap(), transfers: rec.transfers.into_inner().unwrap() }
+    Outcome { device: shared.into_inner().unwrap(), syncs: rec.syncs.into_inner().unwrap(), transfers: rec.transfers.into_inner().unwrap(), carry }
 }
 
 #[test]
@@ -203,9 +250,8 @@ fn sequential_and_parallel_match_one_process() {
                 assert_eq!(o.device.dirty().bits(), whole.dirty().bits(), "round {round} {name}: dirty map");
             }
             assert_eq!(par.syncs, seq.syncs, "round {round} {workers}: frames at the syncs");
-            let flags = |o: &Outcome| o.transfers.iter().map(|t| (t.ends_with_sync, t.only_sync, t.bytes)).collect::<Vec<_>>();
-            assert_eq!(flags(&par).len(), transfers.len());
-            assert!(flags(&par).iter().zip(transfers.iter()).all(|(f, t)| f.2 == t.len()));
+            assert_eq!(flags(&par.transfers), flags(&seq.transfers), "round {round} {workers}");
+            assert!(par.transfers.iter().map(|t| t.bytes).eq(transfers.iter().map(|t| t.len())));
             let ahead = par.transfers.iter().filter(|t| t.ahead).count();
             assert!(ahead > transfers.len() / 4, "round {round}: only {ahead} of {} decoded ahead", transfers.len());
         }
@@ -223,11 +269,38 @@ fn a_carried_black_pixel_is_not_sync_only() {
         let only_sync: Vec<bool> = o.transfers.iter().map(|t| t.only_sync).collect();
         assert_eq!(only_sync, [false, false], "{workers} workers");
     }
-    // Sync-only transfers after a sync stay sync-only (idle Windows sends many).
-    let sync: &[u8] = &[0xaf, 0x20, 0xff, 1];
-    for workers in [0, 3] {
-        let o = run(&[sync, sync], workers);
-        assert!(o.transfers.iter().all(|t| t.only_sync), "{workers} workers");
+    // Sync-only transfers stay sync-only (idle Windows sends many), also when a byte of
+    // padding is left for the next one.
+    for sync in [&[0xaf, 0x20, 0xff, 1][..], &[0xaf, 0x20, 0xff, 1, 0], &[0xaf, 0x20, 0xff, 1, 0xaf, 0xaf]] {
+        for workers in [0, 3] {
+            let o = run_all(&[sync; 3], workers);
+            assert!(o.transfers.iter().all(|t| t.only_sync && t.ends_with_sync), "{workers} workers: {sync:x?}");
+        }
+    }
+}
+
+/// A pixel write split after data that looks like a frame sync: the first transfer does not
+/// end a frame, and the second, which ends the write with zeros, is not sync-only.
+#[test]
+fn a_split_write_that_looks_like_a_sync_is_not_one() {
+    let first: &[u8] = &[0xaf, 0x60, 0, 0, 0x40, 6, 0xaf, 0x20, 0xff, 1];
+    let second: &[u8] = &[0, 0, 0xaf, 0x20, 0xff, 1];
+    for workers in [0, 1, 3] {
+        let o = run(&[first, second], workers);
+        assert_eq!(flags(&o.transfers), [(false, false, 10), (true, false, 6)], "{workers} workers");
+    }
+}
+
+/// Registers written while locked and applied by a sync alone in the next transfer change
+/// the screen: that transfer is not sync-only.
+#[test]
+fn a_sync_that_applies_a_mode_is_not_sync_only() {
+    let mode = mode_set(640, 480);
+    let (registers, sync) = mode.split_at(mode.len() - 4);
+    for workers in [0, 1, 3] {
+        let o = run(&[registers, sync, sync], workers);
+        assert_eq!((o.device.mode().width, o.device.mode().height), (640, 480));
+        assert_eq!(flags(&o.transfers), [(false, false, 20), (true, false, 4), (true, true, 4)], "{workers} workers");
     }
 }
 
