@@ -49,7 +49,7 @@ pub const CAPTURE: Opts = Opts { capture: true, passive: None };
 pub const CAPTURE_PASSIVE: Opts = Opts { capture: true, passive: Some(true) };
 pub const CAPTURE_ACTIVE: Opts = Opts { capture: true, passive: Some(false) };
 
-/// A listener that can be removed again.
+/// A listener, removed when dropped.
 pub struct Listener {
     target: EventTarget,
     name: String,
@@ -57,8 +57,8 @@ pub struct Listener {
     closure: Closure<dyn FnMut(Event)>,
 }
 
-impl Listener {
-    pub fn remove(self) {
+impl Drop for Listener {
+    fn drop(&mut self) {
         let _ = self.target.remove_event_listener_with_callback_and_bool(&self.name, self.closure.as_ref().unchecked_ref(), self.capture);
     }
 }
@@ -256,9 +256,7 @@ pub fn on_touch_click(element: &HtmlElement, predicate: impl Fn(&TouchEvent) -> 
     fn end(state: &RefCell<State>) {
         let mut state = state.borrow_mut();
         state.start = None;
-        if let Some(l) = state.moving.take() {
-            l.remove();
-        }
+        state.moving = None;
     }
 
     fn touches(event: &TouchEvent) -> Vec<(f64, f64)> {
@@ -364,7 +362,7 @@ pub fn lock_scroll_temporarily(element: &HtmlElement, delay: i32) {
     struct Lock {
         element: HtmlElement,
         timeout: i32,
-        listener: Listener,
+        _listener: Listener,
     }
     thread_local! {
         static LOCKS: RefCell<Vec<Lock>> = const { RefCell::new(Vec::new()) };
@@ -379,23 +377,20 @@ pub fn lock_scroll_temporarily(element: &HtmlElement, delay: i32) {
             None => {
                 let (left, top) = (element.scroll_left(), element.scroll_top());
                 let target = element.clone();
-                let listener = listener(element, "scroll", Opts::default(), move |_: Event| {
+                let _listener = listener(element, "scroll", Opts::default(), move |_: Event| {
                     if target.scroll_left() != left || target.scroll_top() != top {
                         target.set_scroll_left(left);
                         target.set_scroll_top(top);
                     }
                 });
-                locks.push(Lock { element: element.clone(), timeout: 0, listener });
+                locks.push(Lock { element: element.clone(), timeout: 0, _listener });
                 locks.len() - 1
             }
         };
         let element = element.clone();
         locks[index].timeout = set_timeout(delay, move || {
             LOCKS.with(|locks| {
-                let mut locks = locks.borrow_mut();
-                if let Some(i) = locks.iter().position(|l| l.element == element) {
-                    locks.remove(i).listener.remove();
-                }
+                locks.borrow_mut().retain(|l| l.element != element);
             });
         });
     });
