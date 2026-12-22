@@ -48,6 +48,8 @@ struct State<E> {
     taken: u64,
     /// Calls to settle once `taken` reaches their last event and its request ends.
     waiters: VecDeque<(u64, oneshot::Sender<Result<(), String>>)>,
+    /// What to wait for once `taken` reaches a position, before the events after it leave.
+    waits: VecDeque<(u64, LocalFuture<()>)>,
     sending: bool,
     releasing: bool,
     /// Pressed as of the last event queued: what the user holds.
@@ -68,6 +70,11 @@ impl<E: Input> State<E> {
         }
     }
 
+    /// The position of the last event queued, on the scale of `taken`.
+    fn end(&self) -> u64 {
+        self.taken + self.pending.len() as u64
+    }
+
     fn held(&self) -> BTreeSet<u8> {
         self.wanted.union(&self.on_host).copied().collect()
     }
@@ -76,6 +83,11 @@ impl<E: Input> State<E> {
 pub struct InputQueue<E> {
     state: RefCell<State<E>>,
     hooks: Hooks<E>,
+}
+
+/// The keys or buttons that `events` press.
+fn presses<'a, E: Input>(events: impl IntoIterator<Item = &'a E>) -> impl Iterator<Item = u8> {
+    events.into_iter().flat_map(Input::changes).filter(|(_, is_down)| *is_down).map(|(code, _)| code)
 }
 
 /// A request on its way and its events.
@@ -87,6 +99,7 @@ impl<E: Input> InputQueue<E> {
             pending: VecDeque::new(),
             taken: 0,
             waiters: VecDeque::new(),
+            waits: VecDeque::new(),
             sending: false,
             releasing: false,
             wanted: BTreeSet::new(),
@@ -123,7 +136,8 @@ impl<E: Input> InputQueue<E> {
                         state.wanted.remove(&code);
                     }
                 }
-                if !state.pending.back_mut().is_some_and(|last| (self.hooks.merge)(last, &event, pressed)) {
+                let waits = state.waits.back().is_some_and(|(position, _)| *position == state.end());
+                if waits || !state.pending.back_mut().is_some_and(|last| (self.hooks.merge)(last, &event, pressed)) {
                     state.pending.push_back(event);
                 }
             }
@@ -131,7 +145,7 @@ impl<E: Input> InputQueue<E> {
                 let _ = tx.send(Ok(()));
                 false
             } else {
-                state.waiters.push_back((state.taken + state.pending.len() as u64, tx));
+                state.waiters.push_back((state.end(), tx));
                 !std::mem::replace(&mut state.sending, true)
             }
         };
@@ -144,19 +158,45 @@ impl<E: Input> InputQueue<E> {
         async move { rx.await.unwrap_or_else(|_| Err("dropped".into())) }
     }
 
+    /// Makes what is queued here from now on wait for what `other` has queued so far. Each queue
+    /// can wait for the other: a wait is always for earlier events, so one of them goes on.
+    pub fn wait_for<T: Input>(&self, other: &Rc<InputQueue<T>>) {
+        let earlier = other.send(Vec::new());
+        let mut state = self.state.borrow_mut();
+        let position = state.end();
+        state.waits.push_back((position, Box::pin(async move { drop(earlier.await) })));
+    }
+
+    /// The wait that holds back the queued events, if one does.
+    fn due_wait(&self) -> Option<LocalFuture<()>> {
+        let mut state = self.state.borrow_mut();
+        let due = !state.pending.is_empty() && state.waits.front().is_some_and(|(position, _)| *position == state.taken);
+        due.then(|| state.waits.pop_front()).flatten().map(|(_, wait)| wait)
+    }
+
     fn next_request(&self) -> Option<Request<E>> {
         let events: Vec<E> = {
             let mut state = self.state.borrow_mut();
-            let count = state.pending.len().min(MAX_EVENTS_PER_REQUEST);
+            let free = state.waits.front().map_or(usize::MAX, |(position, _)| (position - state.taken) as usize);
+            let count = state.pending.len().min(MAX_EVENTS_PER_REQUEST).min(free);
             state.taken += count as u64;
-            state.pending.drain(..count).collect()
+            let events: Vec<E> = state.pending.drain(..count).collect();
+            // The release acknowledged last may be of a key that this request presses again.
+            state.on_host.extend(presses(&events));
+            events
         };
         (!events.is_empty()).then(|| ((self.hooks.post)(events.clone(), false), events))
     }
 
     async fn drain(self: Rc<Self>, mut request: Option<Request<E>>) {
         let mut failed = false;
-        while let Some((sent, events)) = request.take() {
+        loop {
+            let Some((sent, events)) = request.take() else {
+                let Some(wait) = self.due_wait() else { break };
+                wait.await;
+                request = self.next_request();
+                continue;
+            };
             let result = sent.await;
             let settled: Vec<_> = {
                 let mut state = self.state.borrow_mut();
@@ -168,8 +208,8 @@ impl<E: Input> InputQueue<E> {
                 } else {
                     // It may have reached the host all the same: what it pressed counts as held.
                     let dropped = std::mem::take(&mut state.pending);
-                    let pressed = events.iter().chain(&dropped).flat_map(Input::changes).filter(|(_, is_down)| *is_down);
-                    state.on_host.extend(pressed.map(|(code, _)| code));
+                    state.waits.clear();
+                    state.on_host.extend(presses(events.iter().chain(&dropped)));
                     state.waiters.drain(..).collect()
                 }
             };
@@ -250,6 +290,7 @@ impl<E: Input> InputQueue<E> {
         let waiters = {
             let mut state = self.state.borrow_mut();
             state.pending.clear();
+            state.waits.clear();
             state.wanted.clear();
             state.on_host.clear();
             std::mem::take(&mut state.waiters)
@@ -476,6 +517,78 @@ mod tests {
         // The move is still unanswered.
         assert_eq!(q.release_all().now_or_never(), Some(Ok(())));
         assert_eq!(server.requests(), [[at(1, 1)]]);
+    }
+
+    #[test]
+    fn a_key_whose_second_press_is_on_its_way_is_released_on_exit() {
+        let mut pool = LocalPool::new();
+        let (q, server) = keyboard(&pool);
+        pool.run_until(q.send(vec![down(4)])).unwrap();
+        let released = q.send(vec![up(4)]);
+        drop(q.send(vec![down(4)]));
+        pool.run_until(released).unwrap();
+        assert_eq!(server.last(), [down(4)]);
+        drop(q.send(vec![up(4)]));
+        q.release_on_exit();
+        assert_eq!(server.posted.borrow().last(), Some(&(vec![up(4)], true)));
+    }
+
+    #[test]
+    fn two_queues_that_wait_for_each_other_keep_the_order() {
+        let mut pool = LocalPool::new();
+        let (keys, key_server) = keyboard(&pool);
+        let (clicks, _) = mouse(&pool);
+        let click = || clicks.send(vec![left(true), left(false)]);
+        let order = Rc::new(RefCell::new(Vec::new()));
+        let arrives = |name: &'static str, sent: LocalFuture<Result<(), String>>| {
+            let order = order.clone();
+            pool.spawner().spawn_local(async move {
+                sent.await.unwrap();
+                order.borrow_mut().push(name);
+            })
+        };
+        arrives("A", Box::pin(keys.send(vec![down(4)]))).unwrap();
+        arrives("Ctrl down", Box::pin(keys.send(vec![down(224)]))).unwrap();
+        clicks.wait_for(&keys);
+        arrives("Ctrl+click", Box::pin(click())).unwrap();
+        keys.wait_for(&clicks);
+        arrives("Ctrl up", Box::pin(keys.send(vec![up(224)]))).unwrap();
+        clicks.wait_for(&keys);
+        arrives("click", Box::pin(click())).unwrap();
+        pool.run_until_stalled();
+        assert_eq!(*order.borrow(), ["A", "Ctrl down", "Ctrl+click", "Ctrl up", "click"]);
+        assert_eq!(key_server.requests(), [[down(4)], [down(224)], [up(224)]]);
+    }
+
+    #[test]
+    fn a_move_after_a_wait_is_not_joined_to_the_one_before() {
+        let mut pool = LocalPool::new();
+        let (keys, _) = keyboard(&pool);
+        let (moves, server) = mouse(&pool);
+        drop(moves.send(vec![at(0, 0)]));
+        drop(moves.send(vec![at(1, 1)]));
+        moves.wait_for(&keys);
+        drop(moves.send(vec![at(2, 2)]));
+        pool.run_until_stalled();
+        assert_eq!(server.requests(), [[at(0, 0)], [at(1, 1)], [at(2, 2)]]);
+    }
+
+    #[test]
+    fn a_failure_ends_the_waits_with_the_events_behind_them() {
+        let mut pool = LocalPool::new();
+        let (keys, key_server) = keyboard(&pool);
+        let (clicks, click_server) = mouse(&pool);
+        key_server.fail.set(1);
+        drop(keys.send(vec![down(224)]));
+        drop(keys.send(vec![down(5)]));
+        clicks.wait_for(&keys);
+        drop(clicks.send(vec![left(true)]));
+        keys.wait_for(&clicks);
+        drop(keys.send(vec![up(5), up(224)]));
+        pool.run_until_stalled();
+        assert_eq!(click_server.requests(), [[left(true)]]);
+        // The release goes out whole, held back by nothing.
+        assert_eq!(key_server.requests(), [vec![down(224)], vec![up(5), up(224)]]);
     }
 
     #[test]

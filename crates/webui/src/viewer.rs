@@ -130,6 +130,10 @@ struct App {
     mouse: Rc<InputQueue<PointerEventItem>>,
     phone_field: RefCell<phone_keyboard::Field>,
     phone_composing: Cell<bool>,
+    /// Events that press or release a modifier (Ctrl, Shift, Alt, Win), and clicks and wheel
+    /// notches, that did not reach the host yet: neither overtakes the other.
+    modifiers_on_the_way: Cell<u32>,
+    clicks_on_the_way: Cell<u32>,
     /// Caps Lock is on at the remote computer.
     caps_lock: Cell<bool>,
     /// Modifiers released on the remote computer for a paste: their key-up is not sent again.
@@ -231,6 +235,8 @@ impl App {
             }),
             phone_field: RefCell::default(),
             phone_composing: Cell::new(false),
+            modifiers_on_the_way: Cell::new(0),
+            clicks_on_the_way: Cell::new(0),
             caps_lock: Cell::new(false),
             released_for_paste: RefCell::new(HashSet::new()),
             paste_requested_at: Cell::new(0.0),
@@ -435,7 +441,7 @@ fn on_keyboard_key(event: &KeyboardEvent, is_down: bool) {
         let name = if event.code().is_empty() { event.key() } else { event.code() };
         console_warn(&format!("Key '{name}' has no scan code defined"));
     } else {
-        spawn(send_keys_with_update(keys::key_events(a.is_mac, event.meta_key(), scan_code, is_down, &pressed)));
+        spawn(send_pressed_keys(keys::key_events(a.is_mac, event.meta_key(), scan_code, is_down, &pressed)));
     }
 }
 
@@ -627,6 +633,38 @@ fn send_keys_with_update(events: Vec<KeyEvent>) -> impl std::future::Future<Outp
     }
 }
 
+/// Counts something on its way while it lives.
+struct OnTheWay(&'static Cell<u32>);
+
+impl OnTheWay {
+    fn new(count: &'static Cell<u32>) -> Self {
+        count.set(count.get() + 1);
+        Self(count)
+    }
+}
+
+impl Drop for OnTheWay {
+    fn drop(&mut self) {
+        self.0.set(self.0.get() - 1);
+    }
+}
+
+/// Sends keys the user pressed or released. A modifier changes what a click does, so the clicks
+/// made before it reach the host first ([`send_pointer`] does the same the other way round).
+fn send_pressed_keys(events: Vec<KeyEvent>) -> impl std::future::Future<Output = ()> {
+    let a = app();
+    let changes_modifiers = keys::changes_modifiers(&events, &a.keyboard.pressed());
+    if changes_modifiers && a.clicks_on_the_way.get() > 0 {
+        a.keyboard.wait_for(&a.mouse);
+    }
+    let on_the_way = changes_modifiers.then(|| OnTheWay::new(&a.modifiers_on_the_way));
+    let sent = send_keys_with_update(events);
+    async move {
+        sent.await;
+        drop(on_the_way);
+    }
+}
+
 fn update_key_buttons() {
     let a = app();
     let down = a.keyboard.held();
@@ -699,7 +737,15 @@ fn absolute_position() -> (Option<i16>, Option<i16>) {
 }
 
 /// Sends pointer events, reporting failures (once per message) instead of dropping them silently.
+/// A click with Ctrl held waits until the Ctrl is there, and one made after it was released waits
+/// for the release.
 async fn send_pointer(events: Vec<PointerEventItem>) {
+    let a = app();
+    let clicks = events.iter().any(|event| event.wheel.is_some() || !event.changes().is_empty());
+    if clicks && a.modifiers_on_the_way.get() > 0 {
+        a.mouse.wait_for(&a.keyboard);
+    }
+    let _on_the_way = clicks.then(|| OnTheWay::new(&a.clicks_on_the_way));
     if events.iter().flat_map(Input::changes).any(|(_, is_down)| is_down) {
         leave_phone_word();
     }
@@ -1240,7 +1286,7 @@ fn init() {
                 match events {
                     Ok(events) => {
                         leave_phone_word();
-                        send_keys_with_update(events).await;
+                        send_pressed_keys(events).await;
                     }
                     Err(e) => console_error(&e),
                 }

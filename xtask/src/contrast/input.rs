@@ -69,6 +69,8 @@ const CASES: &[Case] = &[
     Case { name: "wheel", phone: false, platform: "Win32", check: wheel },
     Case { name: "layout that failed to load", phone: false, platform: "Win32", check: layout_retry },
     Case { name: "text with Caps Lock on", phone: false, platform: "Win32", check: text_with_caps_lock },
+    Case { name: "clicks around Ctrl", phone: false, platform: "Win32", check: clicks_around_ctrl },
+    Case { name: "reload with a second press on its way", phone: false, platform: "Win32", check: reload_with_second_press },
     Case { name: "idle lock while a mouse move hangs", phone: false, platform: "Win32", check: idle_lock_with_hung_move },
     Case { name: LOCK_WITH_PASSWORD, phone: false, platform: "Win32", check: idle_lock_with_hung_key },
     Case { name: "full screen", phone: false, platform: "Win32", check: full_screen },
@@ -224,6 +226,15 @@ impl Viewer<'_> {
         self.page.evaluate("goOn()").map(|_| ())
     }
 
+    /// Presses a key and waits until the page knows that it arrived (the mock knows before).
+    fn hold_key(&self, code: &str, key: &str, usage: u8, modifiers: u32) -> Result<(), String> {
+        self.hold_requests()?;
+        self.key("rawKeyDown", code, key, modifiers)?;
+        self.go_on()?;
+        self.page.wait_for("answeredInput === 1", DEADLINE)?;
+        self.expect_keys(&[(usage, true)])
+    }
+
     fn leave_window(&self) -> Result<(), String> {
         self.page.evaluate("window.dispatchEvent(new Event('blur'))").map(|_| ())
     }
@@ -280,8 +291,7 @@ fn failed_releases(v: &Viewer) -> Result<(), String> {
 }
 
 fn reload_with_ctrl(v: &Viewer) -> Result<(), String> {
-    v.key("rawKeyDown", "ControlLeft", "Control", CTRL)?;
-    v.expect_keys(&[(224, true)])?;
+    v.hold_key("ControlLeft", "Control", 224, CTRL)?;
     v.page.call("Page.reload", json!({}))?;
     v.expect_keys(&[(224, false)])
 }
@@ -346,6 +356,44 @@ fn text_with_caps_lock(v: &Viewer) -> Result<(), String> {
     v.page.wait_for("!document.getElementById('type-text-send').classList.contains('async-running')", DEADLINE)?;
     v.page.evaluate("document.getElementById('type-text').value = 'c'; document.getElementById('type-text-send').click()")?;
     v.expect_keys(&[(6, true), (6, false)])
+}
+
+fn clicks_around_ctrl(v: &Viewer) -> Result<(), String> {
+    let (x, y) = v.center("screen-canvas")?;
+    let click = || {
+        v.mouse("mousePressed", x, y, true)?;
+        v.mouse("mouseReleased", x, y, false)
+    };
+    v.hold_requests()?;
+    // A slow request with the A: what follows it waits.
+    v.key("rawKeyDown", "KeyA", "a", 0)?;
+    v.key("rawKeyDown", "ControlLeft", "Control", CTRL)?;
+    click()?;
+    v.key("keyUp", "ControlLeft", "Control", 0)?;
+    click()?;
+    v.go_on()?;
+    let expected = json!(["4 true", "224 true", "left true", "left false", "224 false", "left true", "left false"]);
+    let all_sent = v.page.wait_for(&format!("sentInput.length >= {}", expected.as_array().map_or(0, Vec::len)), DEADLINE);
+    let sent = v.page.evaluate("sentInput")?;
+    if sent != expected {
+        return Err(format!("the page sent {sent}, not {expected}"));
+    }
+    all_sent
+}
+
+fn reload_with_second_press(v: &Viewer) -> Result<(), String> {
+    v.hold_key("KeyA", "a", 4, 0)?;
+    v.hold_requests()?;
+    v.key("keyUp", "KeyA", "a", 0)?;
+    v.key("rawKeyDown", "KeyA", "a", 0)?;
+    // The first release arrives, the second press stays on its way.
+    v.page.evaluate("const first = goOn; void 0")?;
+    v.hold_requests()?;
+    v.page.evaluate("first()")?;
+    v.page.wait_for("sentInput.length === 3", DEADLINE)?;
+    v.key("keyUp", "KeyA", "a", 0)?;
+    v.page.call("Page.reload", json!({}))?;
+    v.expect_keys(&[(4, false), (4, false)])
 }
 
 /// The lock screen comes although a request has no answer.
