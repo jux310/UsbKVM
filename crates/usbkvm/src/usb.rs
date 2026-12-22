@@ -53,6 +53,10 @@ const CONFIG: &str = "c.1";
 
 const ESHUTDOWN: i32 = libc::ESHUTDOWN;
 
+/// Exists while the device is disconnected on purpose with the gadget still bound:
+/// `usbkvm-recover.service` then leaves the "not attached" controller alone.
+pub const DETACHED: &str = "/run/usbkvm.detached";
+
 pub fn platform(options: &Options) -> Result<Platform> {
     let udc = options.udc_name()?;
     let gadget = configfs::Gadget::new(&options.gadget);
@@ -64,8 +68,9 @@ pub fn platform(options: &Options) -> Result<Platform> {
         bound: AtomicBool::new(false),
         suspended: AtomicBool::new(false),
         driver: Mutex::default(),
+        detached: DETACHED.into(),
     });
-    let hid = Arc::new(UsbHid::new(gadget.clone()));
+    let hid = Arc::new(UsbHid::new(usb.clone()));
     Ok(Platform {
         screen: pipeline.clone(),
         video: pipeline.clone(),
@@ -92,19 +97,7 @@ fn ignored(e: &io::Error) -> bool {
 }
 
 fn udc_state(udc: &str) -> io::Result<UdcState> {
-    use usbg::udc::State as S;
-    Ok(match usbg::udc::state(udc)? {
-        S::Unknown => UdcState::Unknown,
-        S::NotAttached => UdcState::NotAttached,
-        S::Attached => UdcState::Attached,
-        S::Powered => UdcState::Powered,
-        S::Reconnecting => UdcState::Reconnecting,
-        S::Unauthenticated => UdcState::Unauthenticated,
-        S::Default => UdcState::Default,
-        S::Address => UdcState::Address,
-        S::Configured => UdcState::Configured,
-        S::Suspended => UdcState::Suspended,
-    })
+    Ok(UdcState::parse(&usbg::udc::state(udc)?))
 }
 
 /// The UDC and the DisplayLink function state.
@@ -116,9 +109,21 @@ pub struct UsbState {
     suspended: AtomicBool,
     /// Reset when the host unbinds the function.
     driver: Mutex<HostDriver>,
+    /// [`DETACHED`].
+    detached: PathBuf,
 }
 
 impl UsbState {
+    fn forget_detached(&self) {
+        let _ = std::fs::remove_file(&self.detached);
+    }
+
+    /// Binds the gadget to `udc`, which also connects it.
+    fn bind_to(&self, udc: &str) -> io::Result<()> {
+        self.forget_detached();
+        self.gadget.bind(udc)
+    }
+
     fn ffs_state(&self) -> FfsState {
         FfsState { bound: self.bound.load(Ordering::SeqCst), enabled: self.enabled.load(Ordering::SeqCst), suspended: self.suspended.load(Ordering::SeqCst) }
     }
@@ -143,11 +148,17 @@ impl Usb for UsbState {
     }
 
     fn bind(&self) -> io::Result<()> {
-        self.gadget.bind(&self.udc)
+        self.bind_to(&self.udc)
     }
 
     fn soft_connect(&self, connect: bool) -> io::Result<()> {
-        usbg::udc::soft_connect(&self.udc, connect)
+        if connect {
+            self.forget_detached();
+            return usbg::udc::soft_connect(&self.udc, true);
+        }
+        // First, so the check never sees the disconnect without it.
+        std::fs::write(&self.detached, "")?;
+        usbg::udc::soft_connect(&self.udc, false).inspect_err(|_| self.forget_detached())
     }
 
     fn display_enabled(&self) -> bool {
@@ -200,7 +211,7 @@ struct HidInner {
 
 /// The HID functions (`/dev/hidgN`).
 pub struct UsbHid {
-    gadget: configfs::Gadget,
+    usb: Arc<UsbState>,
     /// The linked mouse function (`Mouse` as u8), readable without the lock that a mouse
     /// switch holds through the unbind and rebind.
     mouse: AtomicU8,
@@ -232,8 +243,8 @@ fn hid_dev_path(gadget: &configfs::Gadget, name: &str) -> io::Result<Option<Path
 }
 
 impl UsbHid {
-    fn new(gadget: configfs::Gadget) -> Self {
-        Self { gadget, mouse: AtomicU8::new(Mouse::None as u8), inner: Arc::new(Mutex::new(HidInner { paths: [None, None, None] })) }
+    fn new(usb: Arc<UsbState>) -> Self {
+        Self { usb, mouse: AtomicU8::new(Mouse::None as u8), inner: Arc::new(Mutex::new(HidInner { paths: [None, None, None] })) }
     }
 
     fn set_mouse(&self, mouse: Mouse) {
@@ -250,7 +261,7 @@ impl UsbHid {
     /// sleeping host or an error does not leave the device detached.
     fn use_mouse_function(&self, name: &str) -> io::Result<()> {
         logger::debug(|| format!("Enabling USB function {name}"));
-        let gadget = &self.gadget;
+        let gadget = &self.usb.gadget;
         let config = gadget.config(CONFIG);
         let initial_udc = gadget.udc()?;
         if !initial_udc.is_empty() {
@@ -265,7 +276,7 @@ impl UsbHid {
         })();
         if !initial_udc.is_empty() {
             logger::debug(|| format!("Setting UDC to {initial_udc}"));
-            gadget.bind(&initial_udc)?;
+            self.usb.bind_to(&initial_udc)?;
         }
         relinked
     }
@@ -294,7 +305,7 @@ impl HidDevice for UsbHid {
         }
         let i = slot(function);
         if inner.paths[i].is_none() {
-            inner.paths[i] = hid_dev_path(&self.gadget, function_name(function))?;
+            inner.paths[i] = hid_dev_path(&self.usb.gadget, function_name(function))?;
         }
         let Some(path) = inner.paths[i].clone() else {
             return Ok(None);
@@ -390,7 +401,7 @@ impl Gadget for UsbGadget {
         let mut carry = Vec::new();
         let (ep0, ep1, supported) = match self.resume.take() {
             Some(mut resume) => {
-                carry = resume.restore(&self.pipeline, &hooks.app().hid).context("Cannot take over the DisplayLink state")?;
+                carry = resume.restore(&self.pipeline, hooks.app()).context("Cannot take over the DisplayLink state")?;
                 self.usb.set_ffs_state(resume.ffs);
                 let supported = shared.lock().vendor_descriptor_supported();
                 logger::debug(|| format!("Restarted in place: {:?}, vendor descriptor supported: {supported}", resume.ffs));
@@ -443,7 +454,7 @@ impl Gadget for UsbGadget {
                 Ok(())
             }),
             control: Box::new(move |stop: StopToken| {
-                let mut handler = DlControl { shared, constants, usb, hooks, udc_errors: 0 };
+                let mut handler = DlControl { shared, constants, usb, hooks };
                 let result = control_loop(&mut ep0, &mut handler, &stop);
                 if stop.is_stopped() {
                     detach(&gadget, &mut ep0, &mut handler);
@@ -611,7 +622,6 @@ struct DlControl {
     constants: Constants,
     usb: Arc<UsbState>,
     hooks: Hooks,
-    udc_errors: u64,
 }
 
 impl ControlHandler for DlControl {
@@ -642,10 +652,7 @@ impl ControlHandler for DlControl {
         logger::debug(|| format!("FunctionFS state changed ({event:?}): bound={} enabled={} suspended={}", state.bound, state.enabled, state.suspended));
         match udc_state(&self.usb.udc) {
             Ok(s) => self.hooks.usb_state(s),
-            Err(e) => {
-                self.udc_errors += 1;
-                logger::error_with("Error while monitoring USB state", &e);
-            }
+            Err(e) => logger::error_with("Error while monitoring USB state", &e),
         }
     }
 
@@ -747,6 +754,37 @@ fn spawn_keyboard_leds(gadget: configfs::Gadget, hooks: Hooks) {
 mod tests {
     use super::*;
     use displaylink::{ControlRequest, Device, Edid};
+
+    /// The recovery check leaves the Pi alone while the device is disconnected on purpose,
+    /// and only then.
+    #[test]
+    fn a_disconnect_is_noted_until_the_device_is_attached_again() {
+        let dir = std::env::temp_dir().join(format!("usbkvm-detached-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("udc")).unwrap();
+        std::fs::write(dir.join("UDC"), "\n").unwrap();
+        let usb = UsbState {
+            gadget: configfs::Gadget::new(&dir),
+            // Absolute, so it stands for the directory in /sys/class/udc.
+            udc: dir.join("udc").to_str().unwrap().to_owned(),
+            enabled: AtomicBool::new(false),
+            bound: AtomicBool::new(false),
+            suspended: AtomicBool::new(false),
+            driver: Mutex::default(),
+            detached: dir.join("detached"),
+        };
+        usb.soft_connect(false).unwrap();
+        assert!(usb.detached.exists());
+        usb.soft_connect(true).unwrap();
+        assert!(!usb.detached.exists());
+        usb.soft_connect(false).unwrap();
+        usb.bind().unwrap();
+        assert!(!usb.detached.exists());
+        // No controller to disconnect.
+        std::fs::remove_dir_all(dir.join("udc")).unwrap();
+        assert!(usb.soft_connect(false).is_err());
+        assert!(!usb.detached.exists());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 
     /// The lock-free replies equal `Device::control` for every request they answer.
     #[test]

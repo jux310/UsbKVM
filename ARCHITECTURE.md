@@ -111,8 +111,7 @@ pub struct HidConfig<'a> { subclass, protocol, no_out_endpoint, report_length, r
 pub mod attr;        // hex16, hex8, int, line, parse_hex, parse_int, parse_dev, lang_dir
 
 // udc
-pub enum State { Unknown, NotAttached, Attached, Powered, Reconnecting, Unauthenticated, Default, Address, Configured, Suspended }
-pub fn names() -> io::Result<Vec<String>>; pub fn state(udc: &str) -> io::Result<State>;
+pub fn names() -> io::Result<Vec<String>>; pub fn state(udc: &str) -> io::Result<String>; // "configured", "not attached"...
 pub fn soft_connect(udc: &str, connect: bool) -> io::Result<()>;
 
 // devutils
@@ -142,8 +141,9 @@ Behaviour the daemon relies on:
 - FunctionFS on Linux 6.18 (checked on the Pi): `io_submit` on an endpoint the
   host has not enabled waits in the kernel until it is enabled (a signal ends
   the wait, the reads then complete with `EINTR`). Errors arrive as
-  completions, never from `io_submit`. Use a blocking ep1: a non-blocking one
-  completes every read at once with `EAGAIN`.
+  completions, never from `io_submit`. The daemon opens ep1 non-blocking and
+  queues reads only while the function is enabled: a read on a disabled endpoint
+  then completes at once with `EAGAIN` instead of waiting.
 - `Ep0::process` answers a SETUP the handler left unanswered with a ZLP (IN),
   the status stage (OUT with `wLength` 0) or a stall (OUT with a data stage,
   USB 2.0 9.2.7); an `Err` before any ep0 I/O stalls it; an
@@ -329,7 +329,7 @@ pub trait Usb {                          // usbg
     fn udc_state(&self) -> io::Result<UdcState>;
     fn gadget_bound(&self) -> io::Result<bool>;
     fn bind(&self) -> io::Result<()>;
-    fn soft_connect(&self, connect: bool) -> io::Result<()>;
+    fn soft_connect(&self, connect: bool) -> io::Result<()>; // a disconnect is noted in /run/usbkvm.detached
     fn display_enabled(&self) -> bool;   // DisplayLink function enabled by the host
     fn host_driver(&self) -> HostDriver; // what the host's DisplayLink driver showed of itself
 }
@@ -423,13 +423,13 @@ redraws, unless it was re-plugged less than 5 minutes ago, deciding under the sa
 `/run/usbkvm-replug.lock` as the deploy's restarts; a whole small update stays unseen until
 the host draws there again). Then it freezes the HID controller (the last reports go along), takes the lock the
 control loop holds around each batch of ep0 events and the signal lock (`HANDOVER`), reads
-the FunctionFS state, writes the handover version, the HID reports, the part of a command the
-decoder carries (`Par::carry`) and `Device::save_state` (flag, decompression table, the
+the FunctionFS state, writes the handover version, the HID reports, the keyboard LEDs, whether
+agents are paused (`App::freeze`), the part of a command the decoder carries (`Par::carry`) and `Device::save_state` (flag, decompression table, the
 16 MiB memory, then the RAM and the applied mode) to a memfd, takes `SPAWN_LOCK` for writing
 (no nmcli or iw spawned then inherits the files) and calls `execve` on `/usr/bin/usbkvm` with
 the memfd, ep0 and ep1 inheritable and `USBKVM_RESUME` naming them with the FunctionFS state.
 The new process takes them in `main` before any thread starts, skips the ConfigFS setup, the
-descriptor writes and `--attach`, restores the HID reports and the device, hands the carried
+descriptor writes and `--attach`, restores the input state and the device, hands the carried
 bytes to its decoder before any transfer, queues the reads and only then serves HTTP: the
 function stays bound, so the host sees no re-plug. Signals (SIGTERM, SIGINT, SIGUSR1,
 SIGUSR2) are blocked in every thread and taken by one thread from a signalfd under the signal
@@ -454,8 +454,8 @@ for a daemon-reload) give the same process lines as the files on disk: every lin
 file read as systemd v257 reads it (comments first, one byte order mark, continued lines,
 blanks), each line with its section (a file with a carriage return or NUL byte compared
 whole), with the same service manager environment (`systemctl show-environment`, also
-recorded), no unit change waiting for a daemon-reload and neither an `EnvironmentFile` (also
-checked in systemd's parsed `EnvironmentFiles`) nor `PassEnvironment`;
+recorded), no unit change waiting for a daemon-reload and neither an `EnvironmentFile` nor
+`PassEnvironment` (as systemd parsed them);
 then it writes the request, sends SIGUSR2, waits for the status and switches the web UI to the
 `.next` link beside the daemon's `--web-dir`. Otherwise the reload fails and nothing changes.
 `usbkvm --self-test` runs the WebRTC cryptography once (a DTLS handshake in memory and the
@@ -469,8 +469,10 @@ service restart does not clear it; rebinding the dwc2 platform driver did once a
 oopsed the kernel the next time. `systemd/usbkvm-recover.timer` reboots the Pi (forced,
 without stopping services, which once hung on the wedged controller) after 30 s
 of "not attached" with a high-speed enumeration in the kernel log of the last 15 minutes (at most every 10 minutes;
-a Pi without a host is left alone). Windows has dropped the device by then, so it is a
-first plug, not a second re-plug. `systemd/usbkvm-watchdog.conf` arms the hardware
+a Pi without a host is left alone, and so is one whose service is stopped or whose USB was
+disconnected from the web UI, which `/run/usbkvm.detached` marks). Windows has dropped the device by then, so it is a
+first plug, not a second re-plug. `crates/usbkvm/tests/recover.rs` runs the unit's scripts on
+a temporary tree. `systemd/usbkvm-watchdog.conf` arms the hardware
 watchdog so a kernel hang resets the Pi.
 
 ## Video crate (`crates/video`)

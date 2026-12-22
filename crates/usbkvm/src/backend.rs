@@ -144,9 +144,9 @@ pub enum UdcState {
 }
 
 impl UdcState {
-    /// Parses the content of the sysfs `state` file (trailing newline allowed).
+    /// Parses what the sysfs `state` file says.
     pub fn parse(value: &str) -> Self {
-        match value.trim_end_matches('\n') {
+        match value {
             "not attached" => Self::NotAttached,
             "attached" => Self::Attached,
             "powered" => Self::Powered,
@@ -194,7 +194,9 @@ pub trait Usb: Send + Sync + 'static {
     /// Binds the gadget to the UDC (writes its name to the gadget's `UDC` file).
     fn bind(&self) -> io::Result<()>;
 
-    /// Writes `connect` or `disconnect` to the UDC's `soft_connect`.
+    /// Writes `connect` or `disconnect` to the UDC's `soft_connect`. A disconnect is noted
+    /// until the next connect or bind, so `usbkvm-recover` does not take it for a wedged
+    /// controller.
     fn soft_connect(&self, connect: bool) -> io::Result<()>;
 
     /// True while the host has the DisplayLink function enabled.
@@ -333,4 +335,19 @@ pub struct Platform {
     pub usb: Arc<dyn Usb>,
     pub stats: Arc<dyn StatisticsSource>,
     pub gadget: Box<dyn Gadget>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn udc_states() {
+        assert_eq!(UdcState::parse("configured"), UdcState::Configured);
+        assert_eq!(UdcState::parse("not attached"), UdcState::NotAttached);
+        assert_eq!(UdcState::parse("suspended"), UdcState::Suspended);
+        assert_eq!(UdcState::parse("weird"), UdcState::Unknown);
+        assert!(UdcState::Configured.is_attached() && UdcState::Attached.is_attached());
+        assert!(!UdcState::Suspended.is_attached() && !UdcState::Powered.is_attached());
+    }
 }

@@ -10,9 +10,15 @@ Description=UsbKVM USB controller and Wi-Fi recovery
 # reboot skips stopping services (--force --force, after a sync): usbkvm's
 # ExecStop unbinds the gadget from the wedged controller, which hung the Pi once.
 # It acts only when the host tried to enumerate in the last 15 minutes (a Pi with
-# no host is left alone), after 30 s of "not attached", at most every 10 minutes.
+# no host is left alone), after 30 s of "not attached", at most every 10 minutes
+# (and not at all when it cannot note the time of the reboot).
 # The host has already dropped the device, so this counts as plugging it in, not
-# as a second re-plug.
+# as a second re-plug. A device detached on purpose looks the same to the
+# controller and is left alone: the service stopped (the controller then has no
+# gadget; its `function` file waits for no lock that a stuck unbind holds, unlike
+# the gadget's UDC file) or USB disconnected from the web UI (/run/usbkvm.detached,
+# from the daemon). The times are the kernel's since the boot, not the clock's: the
+# Pi has no RTC, and NTP can step the clock by hours after the enumeration.
 #
 # It also reboots the Pi when no Wi-Fi device has been connected (to a network or
 # as the setup network) for 5 minutes: a USB unbind can stall the Pi's firmware
@@ -20,27 +26,30 @@ Description=UsbKVM USB controller and Wi-Fi recovery
 # back, so the Pi was unreachable and could not start its setup network either,
 # until it was unplugged. The kernel log goes to /var/lib/usbkvm-recover.wifi.log
 # first (the journal is not kept across boots). A reboot re-plugs the host, so
-# while the Wi-Fi stays down after one, the next waits for an hour of uptime (not
-# the clock: the Pi has no RTC). Nothing happens while the Wi-Fi radio is off
-# (`nmcli radio wifi`) or NetworkManager is not running.
+# while the Wi-Fi stays down after one, the next waits for an hour of uptime.
+# Nothing happens on a board connected by Ethernet, or while the Wi-Fi radio is
+# off (`nmcli radio wifi`) or NetworkManager is not running.
 
 [Service]
 Type=oneshot
-ExecStart=/bin/sh -c '\
-  u=$$(ls /sys/class/udc 2>/dev/null | head -n1); [ -n "$$u" ] || exit 0; \
+# "-": the Wi-Fi is checked whatever happens to the USB check.
+ExecStart=-/bin/sh -c '\
+  f=$$(grep -lsx usbkvm /sys/class/udc/*/function | head -n1); \
   since=/run/usbkvm-recover.since; last=/var/lib/usbkvm-recover.last; now=$$(cut -d. -f1 /proc/uptime); \
-  if [ "$$(cat /sys/class/udc/$$u/state)" != "not attached" ]; then rm -f $$since; exit 0; fi; \
+  if [ -z "$$f" ] || [ -e /run/usbkvm.detached ] || [ "$$(cat "$$(dirname "$$f")/state")" != "not attached" ]; then rm -f $$since; exit 0; fi; \
   [ -f $$since ] || { echo $$now > $$since; exit 0; }; \
   [ $$((now - $$(cat $$since))) -ge 30 ] || exit 0; \
-  journalctl -k --since "-15min" -o cat --no-pager | grep -q "new device is high-speed" || exit 0; \
+  tried=$$(journalctl -k -n 1000 -o short-monotonic --no-pager | grep "new device is high-speed" | tail -n1 | tr -d "[ " | cut -d. -f1); \
+  [ -n "$$tried" ] && [ $$((now - tried)) -le 900 ] || exit 0; \
   t=$$(date +%%s); [ -f $$last ] && [ $$((t - $$(cat $$last))) -lt 600 ] && exit 0; \
+  echo $$t > $$last && sync || exit 0; \
   echo "USB not attached for $$((now - $$(cat $$since))) s while the host tries to enumerate: rebooting"; \
-  echo $$t > $$last; sync; systemctl reboot --force --force'
+  systemctl reboot --force --force'
 ExecStart=/bin/sh -c '\
   since=/run/usbkvm-recover.wifi.since; marker=/var/lib/usbkvm-recover.wifi.rebooted; now=$$(cut -d. -f1 /proc/uptime); \
-  if [ "$$(nmcli radio wifi 2>/dev/null)" != enabled ]; then rm -f $$since; exit 0; fi; \
   devices=$$(nmcli -t -f TYPE,STATE device 2>/dev/null) || { rm -f $$since; exit 0; }; \
-  if echo "$$devices" | grep -q "^wifi:connected"; then rm -f $$since $$marker; exit 0; fi; \
+  if echo "$$devices" | grep -qE "^(wifi|ethernet):connected"; then rm -f $$since $$marker; exit 0; fi; \
+  if [ "$$(nmcli radio wifi 2>/dev/null)" != enabled ]; then rm -f $$since; exit 0; fi; \
   [ -f $$since ] || { echo $$now > $$since; exit 0; }; \
   [ $$((now - $$(cat $$since))) -ge 300 ] || exit 0; \
   [ -f $$marker ] && [ $$now -lt 3600 ] && exit 0; \

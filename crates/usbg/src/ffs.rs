@@ -30,13 +30,10 @@ impl FfsState {
 
     fn apply(&mut self, ev: &Event) -> bool {
         match ev {
-            Event::Bind => self.bound = true,
-            // The kernel drops a pending DISABLE when it queues UNBIND, so an
-            // unbound function is never enabled.
-            Event::Unbind => {
-                self.bound = false;
-                self.enabled = false;
-            }
+            // The kernel drops a pending UNBIND or DISABLE when it queues either of
+            // these; the function is then neither enabled nor suspended.
+            Event::Bind => *self = Self { bound: true, ..Self::default() },
+            Event::Unbind => *self = Self::default(),
             Event::Enable => {
                 self.enabled = true;
                 self.bound = true;
@@ -320,7 +317,7 @@ pub enum Direction {
 
 /// Opens `<mount>/ep<n>`. With `nonblocking`, I/O on an endpoint the host has
 /// not enabled fails with `EAGAIN` (AIO reads complete with it) instead of
-/// waiting for the enable; the AIO receive loop wants a blocking file.
+/// waiting for the enable; the AIO receive loop wants that (see [`crate::aio`]).
 pub fn open_ep(mount: &Path, n: u8, dir: Direction, nonblocking: bool) -> io::Result<File> {
     let path = mount.join(format!("ep{n}"));
     let mut o = OpenOptions::new();
@@ -401,5 +398,18 @@ mod tests {
         // Timeout: nothing to read.
         let n = ep0.process(&mut h, Some(Duration::from_millis(10)));
         assert_eq!(n.unwrap(), 0);
+    }
+
+    /// The kernel drops an unread UNBIND when it queues the BIND after it.
+    #[test]
+    fn a_newly_bound_function_is_neither_enabled_nor_suspended() {
+        let bound = FfsState { bound: true, ..FfsState::default() };
+        for (again, expected) in [(Event::Bind, bound), (Event::Unbind, FfsState::default())] {
+            let mut state = FfsState::default();
+            for event in [Event::Bind, Event::Enable, Event::Suspend, again] {
+                state.apply(&event);
+            }
+            assert_eq!(state, expected, "{again:?}");
+        }
     }
 }
