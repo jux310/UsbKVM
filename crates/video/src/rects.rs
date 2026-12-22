@@ -17,13 +17,12 @@ use crate::sync::{Signal, block_on_timeout, lock};
 use crate::tiles::{DirtyTiles, Rect};
 use crate::wire::{RECT_HEADER_SIZE, rect_header};
 use std::collections::HashMap;
-use std::future::Future;
+use std::future::{Future, poll_fn};
 use std::io;
 use std::ops::Deref;
-use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, Weak};
-use std::task::{Context, Poll, Waker};
+use std::task::{Poll, Waker};
 use std::time::{Duration, Instant};
 
 const MAX_POOLED_BUFFERS: usize = 4;
@@ -62,9 +61,6 @@ struct Subscriber {
     id: u64,
     // The packet waiting to be taken; while it is there the viewer is not ready.
     slot: Option<RectPacket>,
-    // A packet handed to a waiting `next`, not yet taken.
-    handed: Option<RectPacket>,
-    waiting: bool,
     waker: Option<Waker>,
     // Owned by the encode thread.
     needs_full: bool,
@@ -111,7 +107,7 @@ impl RectStreamHub {
             let mut sync = lock(&group.sync);
             let id = sync.next_id;
             sync.next_id += 1;
-            sync.subscribers.push(Subscriber { id, slot: None, handed: None, waiting: false, waker: None, needs_full: true, missed: DirtyTiles::new() });
+            sync.subscribers.push(Subscriber { id, slot: None, waker: None, needs_full: true, missed: DirtyTiles::new() });
             id
         };
         drop(groups);
@@ -147,8 +143,24 @@ impl RectSubscription {
     }
 
     /// The next packet; `None` when the stream ended. Drop the packet once written.
-    pub fn next(&self) -> RectNext<'_> {
-        RectNext { subscription: self, registered: false }
+    pub fn next(&self) -> impl Future<Output = Option<RectPacket>> {
+        poll_fn(|cx| {
+            let mut sync = lock(&self.group.sync);
+            let ended = sync.ended;
+            let Some(subscriber) = sync.subscribers.iter_mut().find(|s| s.id == self.id) else {
+                return Poll::Ready(None);
+            };
+            let Some(packet) = subscriber.slot.take() else {
+                if ended {
+                    return Poll::Ready(None);
+                }
+                subscriber.waker = Some(cx.waker().clone());
+                return Poll::Pending;
+            };
+            drop(sync);
+            self.group.wake.set(); // the viewer can take another packet
+            Poll::Ready(Some(packet))
+        })
     }
 
     /// Blocking [`next`](Self::next): `None` on timeout, `Some(None)` at the end.
@@ -176,68 +188,6 @@ impl Drop for RectSubscription {
             }
             self.group.stop.store(true, Ordering::Release);
             self.group.wake.set();
-        }
-    }
-}
-
-/// Future of [`RectSubscription::next`].
-pub struct RectNext<'a> {
-    subscription: &'a RectSubscription,
-    registered: bool,
-}
-
-impl Future for RectNext<'_> {
-    type Output = Option<RectPacket>;
-
-    fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<RectPacket>> {
-        let group = &self.subscription.group;
-        let id = self.subscription.id;
-        let mut sync = lock(&group.sync);
-        let ended = sync.ended;
-        let Some(subscriber) = sync.subscribers.iter_mut().find(|s| s.id == id) else {
-            return Poll::Ready(None);
-        };
-
-        if let Some(packet) = subscriber.handed.take() {
-            subscriber.waiting = false;
-            subscriber.waker = None;
-            self.registered = false;
-            return Poll::Ready(Some(packet));
-        }
-
-        if let Some(packet) = subscriber.slot.take() {
-            subscriber.waiting = false;
-            subscriber.waker = None;
-            self.registered = false;
-            drop(sync);
-            group.wake.set(); // the viewer can take another packet
-            return Poll::Ready(Some(packet));
-        }
-
-        if ended {
-            return Poll::Ready(None);
-        }
-
-        subscriber.waiting = true;
-        subscriber.waker = Some(cx.waker().clone());
-        let first = !self.registered;
-        self.registered = true;
-        drop(sync);
-        if first {
-            group.wake.set();
-        }
-        Poll::Pending
-    }
-}
-
-impl Drop for RectNext<'_> {
-    fn drop(&mut self) {
-        if self.registered {
-            let mut sync = lock(&self.subscription.group.sync);
-            if let Some(subscriber) = sync.subscribers.iter_mut().find(|s| s.id == self.subscription.id) {
-                subscriber.waiting = false;
-                subscriber.waker = None;
-            }
         }
     }
 }
@@ -302,7 +252,6 @@ fn run(hub: Arc<HubInner>, group: Arc<Group>) {
     let mut sync = lock(&group.sync);
     sync.ended = true;
     for subscriber in &mut sync.subscribers {
-        subscriber.waiting = false;
         if let Some(waker) = subscriber.waker.take() {
             waker.wake();
         }
@@ -444,14 +393,9 @@ fn deliver(group: &Group, packet: RectPacket, region: &DirtyTiles, included: &[u
         // A subscriber that freed its slot during the encode gets the packet only if it owes
         // no tiles: after a resize it would otherwise draw a patch on a cleared canvas.
         if subscriber.is_ready() && (was_included || (!subscriber.needs_full && subscriber.missed.is_empty())) {
-            if subscriber.waiting {
-                subscriber.waiting = false;
-                subscriber.handed = Some(packet.clone());
-                if let Some(waker) = subscriber.waker.take() {
-                    waker.wake();
-                }
-            } else {
-                subscriber.slot = Some(packet.clone());
+            subscriber.slot = Some(packet.clone());
+            if let Some(waker) = subscriber.waker.take() {
+                waker.wake();
             }
 
             if was_included {
@@ -487,6 +431,10 @@ mod tests {
 
     fn next(sub: &RectSubscription) -> RectPacket {
         sub.next_blocking(Some(Duration::from_secs(5))).expect("timeout").expect("ended")
+    }
+
+    fn subscriber(id: u64, needs_full: bool, missed: DirtyTiles) -> Subscriber {
+        Subscriber { id, slot: None, waker: None, needs_full, missed }
     }
 
     #[test]
@@ -560,7 +508,6 @@ mod tests {
 
     #[test]
     fn a_viewer_freed_during_an_encode_gets_only_what_it_can_draw() {
-        let subscriber = |id, needs_full, missed: DirtyTiles| Subscriber { id, slot: None, handed: None, waiting: false, waker: None, needs_full, missed };
         let mut owes = DirtyTiles::with_size(64, 64);
         owes.set_all();
         let group = Group {
@@ -592,6 +539,36 @@ mod tests {
         // The ones left out keep what they are owed, plus these tiles.
         assert!(sync.subscribers[2].needs_full && !sync.subscribers[2].missed.is_empty());
         assert!(!sync.subscribers[3].missed.is_empty());
+    }
+
+    // A viewer has at most one packet not taken yet, also while it waits in `next`: what
+    // comes after it is owed as tiles, not queued.
+    #[test]
+    fn a_waiting_viewer_holds_one_packet() {
+        let hub = RectStreamHub::new(FrameStore::new(64 * 64, 64, 64));
+        let group = Arc::new(Group {
+            settings: EncoderSettings::default(),
+            wake: Signal::default(),
+            stop: AtomicBool::new(false),
+            sync: Mutex::new(GroupSync { subscribers: vec![subscriber(1, false, DirtyTiles::new())], next_id: 2, ended: false }),
+            pool: Arc::new(Mutex::new(Vec::new())),
+        });
+        let viewer = RectSubscription { hub: hub.inner.clone(), group: group.clone(), id: 1 };
+        let woken = Arc::new(crate::sync::Woken::default());
+        let waker = Waker::from(woken.clone());
+        let mut cx = std::task::Context::from_waker(&waker);
+        let mut waiting = std::pin::pin!(viewer.next());
+        assert!(waiting.as_mut().poll(&mut cx).is_pending());
+
+        let mut region = DirtyTiles::with_size(64, 64);
+        region.mark_row(0, 1);
+        for n in [1, 2] {
+            deliver(&group, RectPacket(Arc::new(PacketInner { buffer: vec![n], source_timestamp: None, pool: Weak::new() })), &region, &[1]);
+        }
+        assert!(woken.take());
+        assert!(matches!(waiting.poll(&mut cx), Poll::Ready(Some(packet)) if packet.bytes() == [1]));
+        assert!(std::pin::pin!(viewer.next()).poll(&mut cx).is_pending());
+        assert!(!lock(&group.sync).subscribers[0].missed.is_empty());
     }
 
     #[test]

@@ -9,12 +9,7 @@
 //! below never goes out of range.
 
 pub use dldecode::headers::*;
-pub(crate) use dldecode::wrap256;
-
-#[inline(always)]
-pub(crate) fn u24be(s: &[u8]) -> usize {
-    ((s[0] as usize) << 16) | ((s[1] as usize) << 8) | s[2] as usize
-}
+pub(crate) use dldecode::{u24be, wrap256};
 
 /// Big-endian RGB565 from the stream to little-endian in the framebuffer.
 #[inline(always)]

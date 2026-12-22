@@ -8,7 +8,8 @@
 
 use std::collections::HashMap;
 
-use super::keys::{self, LEFT_SHIFT, MAX_KEY_USAGE};
+use super::keys::{self, MAX_KEY_USAGE};
+use crate::api_types::undo_caps_lock;
 use crate::assets::Assets;
 
 pub const DEFAULT_LAYOUT: &str = "kbdus";
@@ -61,14 +62,8 @@ impl KeyboardLayout {
             _ => {}
         }
         let mut steps = self.map.get(&c)?.clone();
-        // Caps Lock swaps the case of letters typed with or without Shift alone: undo it with Shift.
-        if caps_lock && c.is_alphabetic() {
-            let last = steps.last_mut().unwrap();
-            let keys: Vec<u8> = last.iter().copied().filter(|u| !keys::is_modifier(*u)).collect();
-            let modifiers: Vec<u8> = last.iter().copied().filter(|u| keys::is_modifier(*u)).collect();
-            if keys.len() == 1 && (modifiers.is_empty() || modifiers == [LEFT_SHIFT]) {
-                *last = if modifiers.is_empty() { vec![LEFT_SHIFT, keys[0]] } else { keys };
-            }
+        if caps_lock {
+            steps.iter_mut().for_each(|chord| undo_caps_lock(&self.id, chord));
         }
         Some(steps)
     }
@@ -77,6 +72,7 @@ impl KeyboardLayout {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::agent::keys::LEFT_SHIFT;
 
     fn layout(id: &str) -> KeyboardLayout {
         KeyboardLayout::load(&Assets::embedded(), id).unwrap()
@@ -113,6 +109,57 @@ mod tests {
         assert_eq!(la.steps('ñ', false), Some(vec![vec![0x33]]));
         assert_eq!(la.steps('ñ', true), Some(vec![vec![LEFT_SHIFT, 0x33]]));
         assert_eq!(la.steps('á', false), Some(vec![vec![0x2F], vec![0x04]]));
+    }
+
+    #[test]
+    fn caps_lock_is_undone_on_each_key() {
+        let caps = |id: &str, c: char| layout(id).steps(c, true).unwrap();
+        // AltGr letters.
+        assert_eq!(caps("kbdusx", 'ñ'), [[LEFT_SHIFT, 0xE6, 0x11]]);
+        assert_eq!(caps("kbdusx", 'Ñ'), [[0xE6, 0x11]]);
+        assert_eq!(caps("kbdusx", '¿'), [[0xE6, 0x38]]);
+        assert_eq!(caps("kbduk", 'á'), [[LEFT_SHIFT, 0xE6, 0x04]]);
+        // Digits, symbols and dead keys.
+        assert_eq!(caps("kbdgr", '1'), [[LEFT_SHIFT, 0x1E]]);
+        assert_eq!(caps("kbdgr", '!'), [[0x1E]]);
+        assert_eq!(caps("kbdfr", '¨'), [[0x2F], [0x2C]]);
+        assert_eq!(caps("kbdfr", 'ê'), [[LEFT_SHIFT, 0x2F], [LEFT_SHIFT, 0x08]]);
+        assert_eq!(caps("kbdla", 'á'), [vec![0x2F], vec![LEFT_SHIFT, 0x04]]);
+        // A letter that Caps Lock leaves alone.
+        assert_eq!(caps("kbdsp", 'º'), layout("kbdsp").steps('º', false).unwrap());
+    }
+
+    /// The characters besides A-Z and a-z that Caps Lock changes on each layout, computed
+    /// from Windows' tables (the `VK_CAPITAL` results of the kbdlayout.info XML files).
+    const CHANGED_BY_CAPS_LOCK: &[(&str, &str)] = &[
+        ("kbdbr", "ÀÁÂÃÄÇÈÉÊËÌÍÎÏÑÒÓÔÕÖÙÚÛÜÝàáâãäçèéêëìíîïñòóôõöùúûüýÿ"),
+        ("kbdfr", "!\"$%&'()*+,-./0123456789:;=?_£§¨°µÀÂÃÄÈÊËÌÎÏÑÒÔÕÖÙÛÜàâãäçèéêëìîïñòôõöùûüÿ"),
+        ("kbdgr", "!\"#$%&'()*+,./0123456789:;=?§ÀÁÂÄÈÉÊÌÍÎÒÓÔÖÙÚÛÜÝßàáâäèéêìíîòóôöùúûüý"),
+        ("kbdjpn", ""),
+        ("kbdla", "ÀÁÂÄÇÈÉÊËÌÍÎÏÑÒÓÔÖÙÚÛÜÝàáâäçèéêëìíîïñòóôöùúûüýÿ"),
+        ("kbdru", "ЁАБВГДЕЖЗИЙКЛМНОПРСТУФХЦЧШЩЪЫЬЭЮЯабвгдежзийклмнопрстуфхцчшщъыьэюяё"),
+        ("kbdsp", "ÀÁÂÃÄÇÈÉÊËÌÍÎÏÑÒÓÔÕÖÙÚÛÜÝàáâãäçèéêëìíîïñòóôõöùúûüýÿ"),
+        ("kbduk", "ÁÉÍÓÚáéíóú"),
+        ("kbdus", ""),
+        ("kbdusx", "ÀÁÂÃÄÅÆÇÈÉÊËÌÍÎÏÐÑÒÓÔÕÖØÙÚÛÜÝÞàáâãäåæçèéêëìíîïðñòóôõöøùúûüýþÿ"),
+    ];
+
+    #[test]
+    fn caps_lock_changes_what_windows_says() {
+        let mut files: Vec<String> = std::fs::read_dir(concat!(env!("CARGO_MANIFEST_DIR"), "/../webui/static/kvm/kbd"))
+            .unwrap()
+            .map(|e| e.unwrap().file_name().into_string().unwrap())
+            .collect();
+        files.sort();
+        assert_eq!(files, CHANGED_BY_CAPS_LOCK.iter().map(|(id, _)| format!("{id}.json")).collect::<Vec<_>>());
+        for (id, others) in CHANGED_BY_CAPS_LOCK {
+            let layout = layout(id);
+            let mut changed: Vec<char> =
+                layout.map.keys().copied().filter(|c| !c.is_ascii_alphabetic() && layout.steps(*c, true) != layout.steps(*c, false)).collect();
+            changed.sort();
+            assert_eq!(changed.iter().collect::<String>(), *others, "{id}");
+            assert!(layout.map.keys().filter(|c| c.is_ascii_alphabetic()).all(|c| layout.steps(*c, true) != layout.steps(*c, false)), "{id}");
+        }
     }
 
     #[test]

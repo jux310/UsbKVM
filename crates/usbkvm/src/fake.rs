@@ -13,7 +13,7 @@ use std::time::Instant;
 
 use bytes::{BufMut, Bytes, BytesMut};
 use futures_util::stream;
-use tokio::sync::watch;
+use tokio::sync::{oneshot, watch};
 
 use crate::backend::*;
 use crate::settings::EncoderSettings;
@@ -227,7 +227,7 @@ impl StatisticsSource for FakeStats {
 pub struct FakeVideo {
     screen: Arc<dyn Screen>,
     stats: Arc<FakeStats>,
-    /// `video/h264+frames` records sent with [`FakeVideo::send_h264`], once H.264 is turned on.
+    /// Access units sent with [`FakeVideo::send_h264`], once H.264 is turned on.
     h264: Mutex<Option<tokio::sync::broadcast::Sender<Bytes>>>,
 }
 
@@ -242,11 +242,9 @@ impl FakeVideo {
     }
 
     /// Sends one access unit to the H.264 subscribers; returns how many there are.
-    pub fn send_h264(&self, width: u16, height: u16, key_frame: bool, access_unit: &[u8]) -> usize {
+    pub fn send_h264(&self, access_unit: &[u8]) -> usize {
         let Some(tx) = self.h264.lock().unwrap().clone() else { return 0 };
-        let mut record = video::wire::h264_header(width.into(), height.into(), key_frame, access_unit.len()).to_vec();
-        record.extend_from_slice(access_unit);
-        tx.send(Bytes::from(record)).unwrap_or(0)
+        tx.send(Bytes::copy_from_slice(access_unit)).unwrap_or(0)
     }
 }
 
@@ -326,6 +324,10 @@ pub struct FakeHid {
     screen: Option<Arc<FakeScreen>>,
     fail_writes: AtomicBool,
     time_out_writes: AtomicBool,
+    shut_down: AtomicBool,
+    /// The functions whose device node was found before (`UsbHid` keeps their paths).
+    known: Mutex<Vec<HidFunction>>,
+    held_write: HeldWrite,
     /// Mouse function switches (each one a re-plug on a real gadget).
     switches: std::sync::atomic::AtomicU32,
 }
@@ -345,6 +347,9 @@ impl FakeHid {
             screen: None,
             fail_writes: AtomicBool::new(false),
             time_out_writes: AtomicBool::new(false),
+            shut_down: AtomicBool::new(false),
+            known: Mutex::default(),
+            held_write: Arc::default(),
             switches: std::sync::atomic::AtomicU32::new(0),
         }
     }
@@ -358,7 +363,8 @@ impl FakeHid {
         Self { screen: Some(screen), ..Self::new() }
     }
 
-    /// Whether the device nodes exist (false: `open` returns `Ok(None)`).
+    /// Whether the device nodes exist. Without them `open` returns `Ok(None)`, but the first
+    /// one of a function opened before fails: only then is its known path given up.
     pub fn set_present(&self, present: bool) {
         self.present.store(present, Ordering::SeqCst);
     }
@@ -371,6 +377,20 @@ impl FakeHid {
     /// Makes writes time out (a suspended host takes no reports).
     pub fn set_time_out_writes(&self, time_out: bool) {
         self.time_out_writes.store(time_out, Ordering::SeqCst);
+    }
+
+    /// Makes writes fail with ESHUTDOWN (the host reset the bus or is gone).
+    pub fn set_shut_down(&self, shut_down: bool) {
+        self.shut_down.store(shut_down, Ordering::SeqCst);
+    }
+
+    /// Makes the next write wait, as for a host that has not read the report before it, until
+    /// the sender returned is used or dropped. The receiver tells when it waits.
+    pub fn hold_next_write(&self) -> (oneshot::Receiver<()>, oneshot::Sender<()>) {
+        let (waits_tx, waits) = oneshot::channel();
+        let (go, go_rx) = oneshot::channel();
+        *self.held_write.lock().unwrap() = Some((waits_tx, go_rx));
+        (waits, go)
     }
 
     /// Selects the active mouse function without writing a report.
@@ -387,21 +407,34 @@ impl FakeHid {
     }
 }
 
+/// See [`FakeHid::hold_next_write`].
+type HeldWrite = Arc<Mutex<Option<(oneshot::Sender<()>, oneshot::Receiver<()>)>>>;
+
 struct FakeHidWriter {
     function: HidFunction,
     reports: Reports,
     screen: Option<Arc<FakeScreen>>,
     fail: bool,
     time_out: bool,
+    shut_down: bool,
+    held_write: HeldWrite,
 }
 
 impl HidWriter for FakeHidWriter {
     fn write_report(&mut self, report: &[u8]) -> std::io::Result<()> {
+        let held = self.held_write.lock().unwrap().take();
+        if let Some((waits, go)) = held {
+            let _ = waits.send(());
+            let _ = go.blocking_recv();
+        }
         if self.fail {
             return Err(std::io::Error::from_raw_os_error(5));
         }
         if self.time_out {
             return Err(std::io::Error::new(std::io::ErrorKind::TimedOut, "the host took no HID report"));
+        }
+        if self.shut_down {
+            return Err(std::io::Error::from_raw_os_error(libc::ESHUTDOWN));
         }
         self.reports.lock().unwrap().push((self.function, report.to_vec()));
         if let (Some(screen), HidFunction::AbsoluteMouse, [1, buttons, x0, x1, y0, y1]) = (&self.screen, self.function, report) {
@@ -431,8 +464,14 @@ impl HidDevice for FakeHid {
             self.absolute.store(absolute, Ordering::SeqCst);
             self.switches.fetch_add(1, Ordering::SeqCst);
         }
+        let mut known = self.known.lock().unwrap();
         if !self.present.load(Ordering::SeqCst) {
-            return Ok(None);
+            let Some(i) = known.iter().position(|f| *f == function) else { return Ok(None) };
+            known.remove(i);
+            return Err(std::io::Error::from_raw_os_error(libc::ENOENT));
+        }
+        if !known.contains(&function) {
+            known.push(function);
         }
         Ok(Some(Box::new(FakeHidWriter {
             function,
@@ -440,6 +479,8 @@ impl HidDevice for FakeHid {
             screen: self.screen.clone(),
             fail: self.fail_writes.load(Ordering::SeqCst),
             time_out: self.time_out_writes.load(Ordering::SeqCst),
+            shut_down: self.shut_down.load(Ordering::SeqCst),
+            held_write: self.held_write.clone(),
         })))
     }
 

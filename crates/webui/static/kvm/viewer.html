@@ -895,6 +895,21 @@
 				cursor: pointer;
 			}
 
+			/* Focused while the phone keyboard is open. At 16px or more iPhones do not zoom in on it. */
+			.phone-keyboard {
+				position: fixed;
+				top: 0;
+				left: 0;
+				width: 1px;
+				height: 1px;
+				padding: 0;
+				border: 0;
+				font-size: 16px;
+				resize: none;
+				opacity: 0;
+				pointer-events: none;
+			}
+
 			.pointer-hidden:focus,
 			.pointer-relative:focus {
 				cursor: none !important;
@@ -999,6 +1014,10 @@
 				overflow-y: auto;
 				padding: var(--space-6) var(--space-4);
 				background-color: var(--color-page);
+			}
+
+			body[data-locked] > .setup-screen {
+				display: none;
 			}
 
 			.setup-card {
@@ -1292,12 +1311,13 @@
 			@media (max-width: 600px) {
 				.settings-body { grid-template-columns: minmax(0, 1fr); grid-template-rows: auto minmax(0, 1fr); }
 				.settings-nav {
-					flex-direction: row;
-					overflow-x: auto;
+					/* Every section in sight: a row that scrolls hides the last ones. */
+					display: grid;
+					grid-template-columns: repeat(auto-fit, minmax(72px, 1fr));
 					border-right: 0;
 					border-bottom: 1px solid var(--color-border-subtle);
 				}
-				.settings-nav > .btn { height: 44px; }
+				.settings-nav > .btn { flex-direction: column; justify-content: center; gap: 4px; height: 48px; padding: 0; }
 				.settings-header .btn-icon { width: 44px; height: 44px; }
 				.settings-content { --control-height: 44px; padding: var(--space-3); }
 				.settings-section :is(input[type="text"], input[type="password"], select),
@@ -2190,6 +2210,7 @@
 		<main>
 			<div id="screen-frame" class="screen-container">
 				<canvas id="screen-canvas" class="screen" aria-label="Remote screen" tabindex="-1" width="1920" height="1080"></canvas>
+				<textarea id="phoneKeyboard" class="phone-keyboard" aria-label="Type on the remote computer" tabindex="-1" autocomplete="off" autocapitalize="off" autocorrect="off" spellcheck="false"></textarea>
 				<div id="key-panel-area" class="overlay-area squares left">
 					<div id="key-panel" class="overlay">
 						<div class="overlay-buttons">
@@ -2368,6 +2389,7 @@
 								<input id="jpeg-quality-range" type="range" min="1" max="100" step="1" value="80" aria-label="JPEG quality" />
 								<input id="jpeg-quality" class="number-input" type="number" autocomplete="off" min="1" max="100" step="1" value="80" />
 								<span class="number-suffix" aria-hidden="true">%</span>
+							</div>
 						</div>
 					</section>
 					<section id="settings-network" class="settings-section hidden">

@@ -7,7 +7,7 @@ MCP server (Rust, stdio) that lets an AI agent see and control the computer atta
 |Tool|What it does|
 |-|-|
 |`screenshot`|Capture the screen (JPEG or PNG), downscaled to `max_width`, optionally only a `region` in real screen pixels|
-|`zoom`|A part of a screenshot at full resolution (PNG, up to about 960x600 screen pixels), to read small text|
+|`zoom`|A part of a screenshot at full resolution (PNG, up to about 960x600 screen pixels and 1280 on a side), to read small text|
 |`wait_for_change`|Wait until the screen changes and then stays still; returns what changed|
 |`act`|Run a batch of actions (keys, text, mouse, waits) in one call, then return what changed|
 |`type_text`|Type text with the host's keyboard layout; reports the characters it cannot type instead of guessing|
@@ -22,11 +22,13 @@ MCP server (Rust, stdio) that lets an AI agent see and control the computer atta
 |`wifi_add`|Save a Wi-Fi network (name and password) on the device; it joins it when it is in range and no other saved network is connected|
 |`wifi_remove`|Remove a saved network by its `id`; removing the one in use cuts the device's link|
 
-Each image comes with a `screenshot_id`. Mouse coordinates are pixels of an image: by default the most recent one this server returned (a screenshot, a zoom or an input tool's crop), or the one named by `screenshot_id`. The server converts them to real screen pixels with that image's size and region, and refuses points outside it.
+Each image comes with a `screenshot_id`. Mouse coordinates are pixels of an image: by default the most recent one this server had returned when the call was sent (a screenshot, a zoom or an input tool's crop), or the one named by `screenshot_id`. The server converts them to real screen pixels with that image's size and region, and refuses points outside it.
 
-Input tools return what changed once the screen stopped changing (`screenshot="auto"`): a full-resolution crop around the change when it is small, the full screen when much changed, and no image when nothing changed, which saves most of the image tokens of a long session. `screenshot="full"` always returns the whole screen, `"none"` nothing.
+Input tools return what changed once the screen stopped changing (`screenshot="auto"`): a crop around the change when it is small (at full resolution up to `max_width`), the full screen when much changed, and no image when nothing changed, which saves most of the image tokens of a long session. `screenshot="full"` always returns the whole screen, `"none"` nothing.
 
 `act` also takes `watch_region` (wait only for changes there, to ignore a clock or a blinking cursor elsewhere), `require_change`, `release_held` (release keys the web UI left held instead of refusing to run) and `expect_unchanged` (refuse to run if the screen changed around the action's points since the screenshot, so a click does not land on something that moved). The pointer tools take `release_held` too.
+
+Input tools run one at a time, in the order the calls were sent. Cancelling a call (`notifications/cancelled`) stops its input on the computer and releases what it held, or drops it if it had not started.
 
 ## Install
 
@@ -46,7 +48,7 @@ This puts the `usbkvm-mcp` command in `~/.cargo/bin`.
 |`USBKVM_INSECURE`|`--insecure`|off|Set to `1` to skip TLS certificate checks, for a device served over HTTPS with its self-signed certificate|
 |`USBKVM_PASSWORD`| |none|The password set in the web UI's Settings, if any (environment only, so it does not show in the process list)|
 |`USBKVM_MAX_WIDTH`|`--max-width`|`1280`|Default screenshot width in pixels (16-1920)|
-|`USBKVM_READ_ONLY`|`--read-only`|off|Set to `1` for only `screenshot`, `zoom`, `wait_for_change`, `info` and `wifi_networks`: the agent can look but not type, click or change Wi-Fi|
+|`USBKVM_READ_ONLY`|`--read-only`|off|Set to `1` for only `screenshot`, `zoom`, `wait_for_change`, `info`, `wifi_networks` and `wifi_scan`: the agent can look but not type, click or change Wi-Fi|
 
 ## Claude Code
 
@@ -79,7 +81,7 @@ For other MCP clients, use the same command and environment in their server conf
 - Use an `https://` URL. A device with the default unit redirects `http://` to HTTPS, and the password is not sent again after that redirect, so a configuration from before HTTPS needs its URL updated (and `USBKVM_INSECURE=1` for the self-signed certificate).
 
 - Without a password (set from the web UI's Settings) anyone who can reach the device can control the attached computer; with one, the MCP server needs it in `USBKVM_PASSWORD`.
-- Text is typed with the host's keyboard layout, set on the device with `--keyboard-layout` (`info` shows it). Characters the layout cannot type (emoji, for example) are rejected. If Caps Lock is on, letters are sent with the opposite Shift state so the text still comes out as written.
+- Text is typed with the host's keyboard layout, set on the device with `--keyboard-layout` (`info` shows it). Characters the layout cannot type (emoji, for example) are rejected. If Caps Lock is on, the keys it changes on that layout (also digits, symbols and AltGr letters on some) are sent with the opposite Shift state, so the text still comes out as written.
 - Text goes to the window that has focus: click the field first, in the same `act` batch.
 - Mouse actions need the absolute mouse, which is the default pointer mode. If the web UI switched to the relative mouse, the API answers with an error instead of switching the USB device back by itself.
 - If an input call fails after it was sent (a dropped connection), the input may have reached the computer; the error says so. Take a screenshot before retrying. Failed screenshots and waits are retried once.

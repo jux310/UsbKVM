@@ -74,6 +74,9 @@ impl Browser {
         let mut command = Command::new(&chrome);
         command
             .args(["--headless", "--remote-debugging-pipe", "--no-first-run", "--no-default-browser-check", "--hide-scrollbars", "--mute-audio"])
+            // WebRTC within a page by plain addresses: a random .local name is looked up by
+            // multicast, which macOS keeps from a program without the Local Network permission.
+            .arg("--disable-features=WebRtcHideLocalIpsWithMdns")
             .arg(format!("--user-data-dir={}", profile.display()))
             .arg("about:blank")
             .stdin(Stdio::null())
@@ -159,7 +162,7 @@ impl Drop for Browser {
 }
 
 impl Page<'_> {
-    fn call(&self, method: &str, params: Value) -> Result<Value, String> {
+    pub fn call(&self, method: &str, params: Value) -> Result<Value, String> {
         self.browser.call(method, params, Some(&self.session))
     }
 
@@ -200,6 +203,24 @@ impl Page<'_> {
         let data = result["data"].as_str().ok_or("Chrome returned no screenshot")?;
         let png = BASE64_STANDARD.decode(data).map_err(|e| e.to_string())?;
         std::fs::write(path, png).map_err(|e| format!("{}: {e}", path.display()))
+    }
+
+    /// Runs `script` in every page loaded in this tab from now on, before its own scripts.
+    pub fn run_first(&self, script: &str) -> Result<(), String> {
+        self.call("Page.enable", json!({}))?;
+        self.call("Page.addScriptToEvaluateOnNewDocument", json!({"source": script})).map(|_| ())
+    }
+
+    /// Hides this tab behind a new one of the same window.
+    pub fn hide(&self) -> Result<(), String> {
+        let other = self.browser.call("Target.createTarget", json!({"url": "about:blank", "browserContextId": self.context}), None)?;
+        self.browser.call("Target.activateTarget", json!({"targetId": other["targetId"]}), None)?;
+        self.wait_for("document.hidden", Duration::from_secs(5))
+    }
+
+    pub fn show(&self) -> Result<(), String> {
+        self.browser.call("Target.activateTarget", json!({"targetId": self.target}), None)?;
+        self.wait_for("!document.hidden", Duration::from_secs(5))
     }
 
     pub fn close(self) {

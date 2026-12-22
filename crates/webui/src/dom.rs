@@ -2,14 +2,18 @@
 //! behaviors shared by the views.
 
 use std::cell::{Cell, RefCell};
-use std::future::Future;
+use std::future::{Future, poll_fn};
+use std::pin::pin;
 use std::rc::Rc;
+use std::task::Poll;
 
 use js_sys::{Function, Promise, Reflect};
 use wasm_bindgen::JsCast;
 use wasm_bindgen::prelude::*;
 use wasm_bindgen_futures::JsFuture;
 use web_sys::{AddEventListenerOptions, Document, Element, Event, EventTarget, HtmlButtonElement, HtmlElement, Node, TouchEvent, Window};
+
+use crate::input_queue::LocalFuture;
 
 pub fn window() -> Window {
     web_sys::window().expect("no window")
@@ -49,7 +53,7 @@ pub const CAPTURE: Opts = Opts { capture: true, passive: None };
 pub const CAPTURE_PASSIVE: Opts = Opts { capture: true, passive: Some(true) };
 pub const CAPTURE_ACTIVE: Opts = Opts { capture: true, passive: Some(false) };
 
-/// A listener that can be removed again.
+/// A listener, removed when dropped.
 pub struct Listener {
     target: EventTarget,
     name: String,
@@ -57,8 +61,8 @@ pub struct Listener {
     closure: Closure<dyn FnMut(Event)>,
 }
 
-impl Listener {
-    pub fn remove(self) {
+impl Drop for Listener {
+    fn drop(&mut self) {
         let _ = self.target.remove_event_listener_with_callback_and_bool(&self.name, self.closure.as_ref().unchecked_ref(), self.capture);
     }
 }
@@ -126,6 +130,16 @@ pub async fn sleep(ms: i32) {
         window().set_timeout_with_callback_and_timeout_and_arguments_0(&resolve, ms).expect("setTimeout");
     });
     let _ = JsFuture::from(promise).await;
+}
+
+/// Waits for `work`, at most `ms`; whether it ended.
+pub async fn ends_within(work: &mut LocalFuture<()>, ms: i32) -> bool {
+    let mut timeout = pin!(sleep(ms));
+    poll_fn(|cx| match work.as_mut().poll(cx) {
+        Poll::Ready(()) => Poll::Ready(true),
+        Poll::Pending => timeout.as_mut().poll(cx).map(|()| false),
+    })
+    .await
 }
 
 /// `performance.now()`.
@@ -256,9 +270,7 @@ pub fn on_touch_click(element: &HtmlElement, predicate: impl Fn(&TouchEvent) -> 
     fn end(state: &RefCell<State>) {
         let mut state = state.borrow_mut();
         state.start = None;
-        if let Some(l) = state.moving.take() {
-            l.remove();
-        }
+        state.moving = None;
     }
 
     fn touches(event: &TouchEvent) -> Vec<(f64, f64)> {
@@ -355,49 +367,6 @@ pub fn init_drop(drop: &HtmlElement) {
             close_drop(&drop);
             let _ = toggle.focus();
         }
-    });
-}
-
-/// Keeps `element` from scrolling for `delay` ms (typing on the phone keyboard scrolls the
-/// focused screen otherwise).
-pub fn lock_scroll_temporarily(element: &HtmlElement, delay: i32) {
-    struct Lock {
-        element: HtmlElement,
-        timeout: i32,
-        listener: Listener,
-    }
-    thread_local! {
-        static LOCKS: RefCell<Vec<Lock>> = const { RefCell::new(Vec::new()) };
-    }
-    LOCKS.with(|locks| {
-        let mut locks = locks.borrow_mut();
-        let index = match locks.iter().position(|l| l.element == *element) {
-            Some(i) => {
-                clear_timeout(locks[i].timeout);
-                i
-            }
-            None => {
-                let (left, top) = (element.scroll_left(), element.scroll_top());
-                let target = element.clone();
-                let listener = listener(element, "scroll", Opts::default(), move |_: Event| {
-                    if target.scroll_left() != left || target.scroll_top() != top {
-                        target.set_scroll_left(left);
-                        target.set_scroll_top(top);
-                    }
-                });
-                locks.push(Lock { element: element.clone(), timeout: 0, listener });
-                locks.len() - 1
-            }
-        };
-        let element = element.clone();
-        locks[index].timeout = set_timeout(delay, move || {
-            LOCKS.with(|locks| {
-                let mut locks = locks.borrow_mut();
-                if let Some(i) = locks.iter().position(|l| l.element == element) {
-                    locks.remove(i).listener.remove();
-                }
-            });
-        });
     });
 }
 

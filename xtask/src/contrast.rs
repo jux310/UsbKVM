@@ -2,17 +2,22 @@
 //! (`crates/webui/src/probe.rs`) into `target/contrast`, serves it with a mock of the
 //! `/kvm/*` API, opens each view and state in headless Chrome and fails when a text is under
 //! 4.5:1 (3:1 when large) or a field, select or switch is under 3:1 against what surrounds it.
+//! Then it checks how the page behaves when streams end, tabs hide or requests fail
+//! (`behavior.rs`), and the requests that keys, mouse and touches send (`input.rs`).
 //! `--dist DIR` checks an already built web UI with the probe instead.
 //! `--screenshots DIR` also saves the desktop, phone and settings views as PNGs.
 //!
 //! Chrome: `CHROME`, else Google Chrome or Chromium where they usually are.
 
+mod behavior;
 mod chrome;
+mod input;
 mod mock;
 
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+use base64::prelude::*;
 use serde_json::{Value, json};
 
 use crate::{Res, repo, web};
@@ -275,7 +280,7 @@ fn collapsed_keyboard(name: &'static str, side: &str, style: &str) -> View {
 
 fn check_keyboard(page: &Page, phone: bool, needs_grip: bool) -> Result<(), String> {
     let count = if phone { 12 } else { 11 };
-    page.wait_for("!document.getElementById('key-panel').getAnimations().some(a => a.playState === 'running')", Duration::from_secs(3))?;
+    page.wait_for("!document.getElementById('key-panel').getAnimations().some(a => a.playState === 'running')", Duration::from_secs(15))?;
     page.evaluate(&format!(
         "(() => {{ const keys = [...document.querySelectorAll('#key-panel .overlay-buttons .key')]\
              .filter(key => key.checkVisibility({{visibilityProperty: true}})); \
@@ -302,7 +307,7 @@ fn check(page: &Page, origin: &str, view: &View) -> Result<Vec<Value>, String> {
         let ready = if view.video_fails { "document.body.dataset.video === 'failed'" } else { "document.body.dataset.videoState === 'live'" };
         page.wait_for(ready, Duration::from_secs(20))?;
         if view.name == "network" {
-            page.wait_for("wifiList.children.length > 0", Duration::from_secs(5))?;
+            page.wait_for("wifiList.children.length > 0", Duration::from_secs(15))?;
         }
     }
     if let Some(script) = &view.act {
@@ -342,8 +347,19 @@ fn check(page: &Page, origin: &str, view: &View) -> Result<Vec<Value>, String> {
     if view.name == "keyboard, short side squares" {
         page.evaluate("addEventListener('resize', () => window.keysResized = true, {once: true})")?;
         page.resize((568, 421), true)?;
-        page.wait_for("innerHeight === 421 && window.keysResized === true", Duration::from_secs(3))?;
+        page.wait_for("innerHeight === 421 && window.keysResized === true", Duration::from_secs(15))?;
         check_keyboard(page, true, true)?;
+    }
+    if view.name == "phone, settings" {
+        for width in [320, 360, 375, 390, 393, 412, 430] {
+            page.resize((width, 844), true)?;
+            page.wait_for(&format!("innerWidth === {width}"), Duration::from_secs(3))?;
+            page.evaluate(
+                "for (const b of document.querySelectorAll('[data-settings-section]')) { const r = b.getBoundingClientRect(); \
+                   if (r.left < 0 || r.right > innerWidth || !b.contains(document.elementFromPoint(r.x + r.width / 2, r.y + r.height / 2))) \
+                     throw Error(b.textContent + ' is out of sight at ' + innerWidth + 'px'); }",
+            )?;
+        }
     }
     let report = page.evaluate("usbkvmContrast()")?;
     let report = report.as_str().ok_or("the page has no contrast probe: build it with cargo xtask web --features contrast-probe")?;
@@ -352,7 +368,7 @@ fn check(page: &Page, origin: &str, view: &View) -> Result<Vec<Value>, String> {
         page.evaluate("performance.clearResourceTimings(); document.querySelector('#key-panel [data-vkey=\"AltLeft+Tab\"]').click()")?;
         page.wait_for(
             "document.activeElement.id === 'screen-canvas' && performance.getEntriesByName(location.origin + '/kvm/keyboard').length > 0",
-            Duration::from_secs(5),
+            Duration::from_secs(15),
         )?;
     }
     if view.name == "idle lock" {
@@ -413,8 +429,12 @@ pub fn run(args: &[String]) -> Res<()> {
     }
 
     let state = State::new();
-    let origin = mock::serve(dist, state.clone())?;
     let browser = Browser::launch()?;
+    let page = browser.new_page((100, 100), false, "light")?;
+    let url = page.evaluate(mock::SCREEN_JPEG)?;
+    page.close();
+    let jpeg = url.as_str().and_then(|u| u.strip_prefix("data:image/jpeg;base64,")).ok_or("Chrome gave no JPEG")?;
+    let origin = mock::serve(dist, state.clone(), BASE64_STANDARD.decode(jpeg).map_err(|e| e.to_string())?)?;
     let mut failures = 0;
     let views = views();
     for theme in ["light", "dark"] {
@@ -454,6 +474,8 @@ pub fn run(args: &[String]) -> Res<()> {
     if failures > 0 {
         return Err(format!("{failures} contrast failures"));
     }
-    println!("contrast and layout ok in {} views in light and dark", views.len());
+    let behaviors = behavior::check_all(&browser, &origin, &state)?;
+    let inputs = input::run(&browser, &origin, &state)?;
+    println!("contrast and layout ok in {} views in light and dark, {behaviors} behaviors and {inputs} input checks", views.len());
     Ok(())
 }

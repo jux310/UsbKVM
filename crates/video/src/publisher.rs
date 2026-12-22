@@ -492,14 +492,12 @@ impl<L: SourceLock + ?Sized> Inner<L> {
                 let mut changed = result.changed;
                 if !result.full && self.options.check_partial_diffs {
                     self.partial_diffs_checked.fetch_add(1, Ordering::Relaxed);
-                    stats::add(Counter::partial_diffs_checked, 1);
                     let destination = frame.pixels_mut();
                     let same = (0..height).all(|y| plane.pixels[y * stride..y * stride + width] == destination[y * width..(y + 1) * width]);
                     if !same {
                         if self.partial_diff_mismatches.fetch_add(1, Ordering::Relaxed) == 0 {
                             log::error!("Partial diff missed a change: the decoder wrote outside the recorded ranges");
                         }
-                        stats::add(Counter::partial_diff_mismatches, 1);
                         copy_changed(plane.pixels, stride, destination, width, height, tiles);
                         changed = true;
                     }

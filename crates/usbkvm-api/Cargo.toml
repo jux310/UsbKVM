@@ -6,7 +6,7 @@ rust-version.workspace = true
 publish.workspace = true
 license.workspace = true
 repository.workspace = true
-description = "Request and response types of the UsbKVM /kvm and agent APIs, shared by the daemon and the web UI"
+description = "Request and response types of the UsbKVM /kvm and agent APIs and the Caps Lock rule of its keyboard layouts, shared by the daemon and the web UI"
 
 [build-dependencies]
 sha2 = "0.10"

@@ -17,15 +17,15 @@ arm64 binary from `cargo xtask build-pi`) and `target/contrast`.
 
 | Crate | Path | Contents |
 |-|-|-|
-| `usbkvm-api` | `crates/usbkvm-api` | The request and response bodies of `/kvm/*` and `/api/agent/v1/*` (serde) and the JSON writer of the responses; used by the daemon and the web UI. |
+| `usbkvm-api` | `crates/usbkvm-api` | The request and response bodies of `/kvm/*` and `/api/agent/v1/*` (serde), the JSON writer of the responses, and the Caps Lock rule of the keyboard layouts (which keys each Windows layout applies it to); used by the daemon and the web UI. |
 | `dldecode` | `crates/dldecode` | Comp16/Comp8 nibble decoder (NEON stores) and the parallel transfer decoder `par`: workers decode whole transfers ahead, one commit thread applies them in order. |
 | `displaylink` | `crates/displaylink` | The DisplayLink device model: registers, 16 MiB framebuffer with slack, every command, decompression tables, frame syncs, dirty map, extracting the RGB565 frame, EDID builder, vendor descriptor, answers to vendor control requests, sequential and parallel decoder drivers. Pure logic, no I/O, builds and tests on macOS. |
 | `usbg` | `crates/usbg` | ConfigFS gadget (device, strings, config, FunctionFS and HID functions), UDC bind/unbind and state, FunctionFS ep0 (descriptors, strings, event loop, control requests through a callback trait), bulk OUT reads with Linux AIO keeping N reads queued at all times, HID report writers and the keyboard LED reader. Linux only (cfg), with the pure parts testable anywhere. |
 | `video` | `crates/video` | Frame publisher (sync-aware, on demand, partial diffs from the dirty map), published RGB565 frame with update sequence and dirty tiles, JPEG (libturbojpeg, static) incl. RGB565 to YUV, V4L2 M2M H.264 encoder (`src/v4l2.rs`), rect stream hub (encode once per setting, fan out) and H.264 hub. |
 | `usbkvm` | `crates/usbkvm` | The binary: CLI, startup order, HTTP(S) server (axum on hyper, rustls, self-signed P-256 certificate with host-name SANs via rcgen), the `/kvm/*` endpoints, the WebRTC sessions of the H.264 stream (`src/webrtc.rs`: str0m with its cryptography from dimpl, ring and `aes`), the agent API `/api/agent/v1/*`, the events long-poll, embedded web assets, statistics line, recording and replay modes, SIGUSR1 debug toggle, fail-fast rules. |
 | `usbkvm-mcp` | `crates/usbkvm-mcp` | MCP server (stdio JSON-RPC, no SDK) for the agent API, run on the agent's machine: screenshots as coordinate frames, zoom, waits and input tools, plus the device's saved Wi-Fi networks through `/kvm/wifi` (ureq with rustls). |
-| `xtask` | `xtask` | Repository tasks, `cargo xtask <task>` (alias in `.cargo/config.toml`): `web` (build `target/web`), `contrast` (the web UI with its `contrast-probe` feature, `window.usbkvmContrast()` in `crates/webui/src/probe.rs`, served with a mock `/kvm/*` API and checked for contrast and layout in both themes in headless Chrome over the DevTools pipe), `api-hash`, `deploy` (to the Pi over ssh: a restart in place, or one restart with the 5-minute re-plug rule; the steps on the Pi are `sh` scripts it sends over ssh's stdin), `prepare-sd`, `kbd-download` and `kbd-convert`. |
-| `webui` | `crates/webui` | The web UI, compiled to `wasm32-unknown-unknown` and bound with wasm-bindgen and web-sys (no framework, the DOM of `crates/webui/static/kvm/viewer.html`): the screen streams (H.264 over WebRTC drawn into the screen canvas, JPEG rects), keyboard and mouse input, session status, toolbar tools, the settings drawer, USB, agent, Wi-Fi and password state, the lock screen (also after a while without input, which stops the stream), and the setup page served instead of the viewer on the Pi's setup network. The logic without a browser (key codes, layouts, the keyboard request queue, merging mouse moves) is tested natively. |
+| `xtask` | `xtask` | Repository tasks, `cargo xtask <task>` (alias in `.cargo/config.toml`): `web` (build `target/web`), `contrast` (the web UI with its `contrast-probe` feature, `window.usbkvmContrast()` in `crates/webui/src/probe.rs`, served with a mock `/kvm/*` API and checked for contrast and layout in both themes, for what it does when streams end, tabs hide or requests fail, and for the requests that keys, mouse and touches send, in headless Chrome over the DevTools pipe), `api-hash`, `deploy` (to the Pi over ssh: a restart in place, or one restart with the 5-minute re-plug rule; the steps on the Pi are `sh` scripts it sends over ssh's stdin), `prepare-sd`, `kbd-download` and `kbd-convert`. |
+| `webui` | `crates/webui` | The web UI, compiled to `wasm32-unknown-unknown` and bound with wasm-bindgen and web-sys (no framework, the DOM of `crates/webui/static/kvm/viewer.html`): the screen streams (H.264 over WebRTC drawn into the screen canvas, JPEG rects), keyboard and mouse input, session status, toolbar tools, the settings drawer, USB, agent, Wi-Fi and password state, the lock screen (also after a while without input, which stops the stream), and the setup page served instead of the viewer on the Pi's setup network. The logic without a browser (key codes, layouts, the input request queues, what a phone keyboard changed, mouse positions and the wheel, when to fall back to JPEG) is tested natively. |
 
 Web UI: `cargo xtask web` builds `crates/webui` (Cargo profile `wasm`, optimized for size)
 and runs wasm-bindgen into `target/web/kvm` (`viewer.js`, `viewer_bg.wasm`) next to a copy
@@ -53,7 +53,7 @@ pub fn descriptors_blob(fs: &[Descriptor], hs: &[Descriptor], ss: &[Descriptor],
 pub fn strings_blob(lang: u16, strings: &[&str]) -> Result<Vec<u8>, InvalidStrings>;
 pub struct ControlRequest { pub request_type: u8, pub request: u8, pub value: u16, pub index: u16, pub length: u16 }
 impl ControlRequest { from_bytes, to_bytes, is_in, is_device_recipient, is_interface_recipient,
-    is_endpoint_recipient, is_standard, is_class, is_vendor, is_get_descriptor }
+    is_standard, is_class, is_vendor, is_get_descriptor }
 pub enum Event { Bind, Unbind, Enable, Disable, Setup(ControlRequest), Suspend, Resume, Unknown(u8) }
 
 // ffs: ep0 and endpoint files
@@ -111,8 +111,7 @@ pub struct HidConfig<'a> { subclass, protocol, no_out_endpoint, report_length, r
 pub mod attr;        // hex16, hex8, int, line, parse_hex, parse_int, parse_dev, lang_dir
 
 // udc
-pub enum State { Unknown, NotAttached, Attached, Powered, Reconnecting, Unauthenticated, Default, Address, Configured, Suspended }
-pub fn names() -> io::Result<Vec<String>>; pub fn state(udc: &str) -> io::Result<State>;
+pub fn names() -> io::Result<Vec<String>>; pub fn state(udc: &str) -> io::Result<String>; // "configured", "not attached"...
 pub fn soft_connect(udc: &str, connect: bool) -> io::Result<()>;
 
 // devutils
@@ -142,8 +141,9 @@ Behaviour the daemon relies on:
 - FunctionFS on Linux 6.18 (checked on the Pi): `io_submit` on an endpoint the
   host has not enabled waits in the kernel until it is enabled (a signal ends
   the wait, the reads then complete with `EINTR`). Errors arrive as
-  completions, never from `io_submit`. Use a blocking ep1: a non-blocking one
-  completes every read at once with `EAGAIN`.
+  completions, never from `io_submit`. The daemon opens ep1 non-blocking and
+  queues reads only while the function is enabled: a read on a disabled endpoint
+  then completes at once with `EAGAIN` instead of waiting.
 - `Ep0::process` answers a SETUP the handler left unanswered with a ZLP (IN),
   the status stage (OUT with `wLength` 0) or a stall (OUT with a data stage,
   USB 2.0 9.2.7); an `Err` before any ep0 I/O stalls it; an
@@ -200,17 +200,16 @@ pub fn only_frame_sync(transfer: &[u8]) -> bool;
 pub mod replay { pub fn transfers(recording: &[u8]) -> impl Iterator<Item = Recorded<'_>>; pub fn record(..); }
 
 // Decoding under the lock shared with the publisher.
-pub struct SharedDevice; // new(Device) -> Arc<Self>, lock() -> MutexGuard<Device>, condvar(), into_inner()
+pub struct SharedDevice; // new(Device) -> Arc<Self>, lock() -> MutexGuard<Device>, into_inner()
 pub trait Observer: Send + Sync {
     // Decoder thread, lock held, right after register 0xff was set non-zero.
-    // May wait on shared.condvar() with the guard (releases the lock) to read
-    // the frame exactly at the sync.
-    fn frame_sync<'a>(&self, shared: &'a SharedDevice, device: MutexGuard<'a, Device>) -> MutexGuard<'a, Device>;
+    // Decoding waits until it returns: the frame is exactly the one at the sync.
+    fn frame_sync(&self, device: &mut Device);
     // After each transfer, without the lock.
     fn transfer_processed(&self, info: TransferInfo); // ends_with_sync, only_sync, bytes, ahead, apply_ns, decode_ns
 }
-pub struct SequentialDecoder; // new(shared, observer); submit(&[u8]); carried(); overflows
-pub struct ParallelDecoder;   // new(shared, workers, observer); submit(&mut self, &[u8]); flush(); stats() -> ParallelStats { ahead, sequential }
+pub struct SequentialDecoder; // new(shared, observer); submit(&[u8]); carried(); discard_carry(); overflows
+pub struct ParallelDecoder;   // new(shared, workers, observer); submit(&mut self, &[u8]); flush(); discard_carry(); stats() -> ParallelStats { ahead, sequential }
 ```
 
 Notes:
@@ -221,11 +220,16 @@ Notes:
   other command through `Device::process`. A worker stops decoding a transfer ahead once
   its Comp16 pixels would pass 4 MiB (a 1920x1080 frame fits); that
   transfer is applied whole on the commit thread.
+  The buffers of applied transfers (the copy, the pixels, the op list) are used
+  again for the next ones, at most 8 MiB of them, and freed after 2 s without a
+  large transfer.
 - The only `unsafe` is the call into `dldecode::comp16` (bounds asserted).
 - Carry, the same in both decoders (`dldecode::par::MAX_CARRY`): bytes left
   by a transfer, also a whole transfer holding only the start of a command,
   are put in front of the next one; more than 64 KiB is dropped (counted in
-  `SequentialDecoder::overflows`).
+  `SequentialDecoder::overflows`). When a read fails because the host disabled
+  the function, the receive loop drops them (`discard_carry`): the host starts
+  over with a new command.
 - `dldecode::Tables::build` panics on a table outside 16..=4096 nodes or with
   a jump past it (`Device` validates LoadDecompTable before building), so
   `comp16`'s unchecked row reads stay inside the tables.
@@ -273,7 +277,8 @@ Startup order (`main` and `run_until`): recording from `USBKVM_DL_RECORD`, SIGUS
 create), listeners bound, `Gadget::configure`, statistics logger, `Gadget::start`,
 receive loop thread (an error, a panic or an unexpected return ends the process with `abort`), `--attach` binds the UDC
 after 1 s, control loop until it returns or SIGTERM/SIGINT; on stop the USB control loop unbinds the
-UDC while it still reads ep0 events, then the process exits.
+UDC while it still reads ep0 events, then the process exits (with a capture running, once its
+queue is on the disk, 10 s at most).
 
 Web assets: `build.rs` embeds `target/web` (build it first with `cargo xtask web`; the build
 fails with that hint otherwise), served at their relative paths (`kvm/viewer.html`), text
@@ -325,8 +330,9 @@ pub trait Usb {                          // usbg
     fn udc_state(&self) -> io::Result<UdcState>;
     fn gadget_bound(&self) -> io::Result<bool>;
     fn bind(&self) -> io::Result<()>;
-    fn soft_connect(&self, connect: bool) -> io::Result<()>;
+    fn soft_connect(&self, connect: bool) -> io::Result<()>; // a disconnect is noted in /run/usbkvm.detached
     fn display_enabled(&self) -> bool;   // DisplayLink function enabled by the host
+    fn host_driver(&self) -> HostDriver; // what the host's DisplayLink driver showed of itself
 }
 pub trait StatisticsSource { fn snapshot(&self) -> Statistics; } // statistics line counters, ns
 pub trait Gadget {                       // usbg + displaylink + video publisher
@@ -340,7 +346,8 @@ pub trait TransferSink { fn process(&mut self, transfer: &[u8]); } // replay fee
 
 The gadget reports back through `app::Hooks`: `usb_state(UdcState)` on every FunctionFS
 state change (publishes `usb/state` when attached-ness changes; on `Configured` it also
-releases input left held after a HID report timed out, which every keyboard or mouse batch
+releases input left held after a HID report timed out or found the host gone (a bus reset, no
+device node), which every keyboard or mouse batch
 also does first: a host in S3 keeps USB configured), `keyboard_leds(u8)` for
 each LED report read from `bkb`, and `record(&[u8])` for each bulk transfer. The server
 keeps the HID report state and builds the reports (boot keyboard 8 bytes, boot mouse 4,
@@ -348,15 +355,19 @@ absolute mouse report 1 of 6 bytes and wheel report 2), so `HidDevice` only writ
 The absolute mouse spans the host's desktop, which Windows maps to its main display: with a
 duplicated desktop of another shape (4:3 on the 16:9 screen) the frame has black bars, and
 `HidController::content_area` finds the area between them (at most every 250 ms for a
-changing frame), so positions in screen pixels land where they are on screen.
+changing frame, on a blocking thread while pointer moves use the last area, up to 1 s old),
+so positions in screen pixels land where they are on screen. A position is sent as the middle
+of its pixel, `(2 * p + 1) * 32767 / (2 * size)`: hosts truncate when they map it back, so a
+pixel's edge would land on the pixel before it.
 
 `mirror::supervise` (started by `run_until`) keeps the host's main screen on UsbKVM. While
 the UDC is configured, the display enabled, the absolute mouse active and the host's
 DisplayLink driver is Windows' (`Usb::host_driver`: EDID reads at `wIndex` 0x10a1 or the
 second encryption key, which Linux's `udl` and `udlfb` never use; reset when the host
 unbinds the function, so not known after a restart in place until the host reads the EDID
-again), it waits 8 s after the display is enabled or resized, until the frame has been still for a second (a screen saver or a
-video would change the screen near the points anyway), then moves the
+again), it asks for the screen to be published every second (with no viewer nobody else does), waits 8 s after the display is enabled or resized, until the frame has been still for a second (a screen saver or a
+video would change the screen near the points anyway) and until no agent batch runs and no key
+or button is held, then moves the
 pointer to two points of the desktop's area and looks for the cursor there. A probe after
 which more than a quarter of the screen changed (a screen saver ending at the move) tells
 nothing and is repeated 8 s later, at most ten times. When the cursor does not show, Windows
@@ -372,7 +383,9 @@ Only an explicit mouse type change (a `/kvm/pointer` reset, what the web UI's me
 with `--allow-replug` may switch the mouse function; any other mouse batch for the other
 function gets `PointerResult::SwitchRefused` with nothing sent, and `/kvm/usb/detach` needs
 the flag too, so neither a stale tab nor the agent API's cleanup can re-plug the device.
-Agent batches hold `agent_lock` until their response is built. Agent screenshots copy the region as RGB565 under the
+Agent batches hold `agent_lock` until their response is built, or, when their client leaves,
+until what they pressed is released. A report being written then still goes out: its thread
+keeps the report state locked until it ends (at most 1 s), so the release comes after it. Agent screenshots copy the region as RGB565 under the
 frame lock, then downscale and convert it row by row on one blocking job that holds the
 capture permit until the encode ends.
 `--replay` uses `replay::ReplayGadget` with `pipeline::DecoderSink`: the recording
@@ -394,9 +407,9 @@ answered from copies taken at start, without the device lock the decoder holds; 
 requests go to `displaylink::Device::control` (OUT data read first; unknown encryption
 keys logged); unhandled ones get the FunctionFS default (ZLP or status stage). Mouse
 switching rebinds whenever the gadget was bound, also after a failed relink. Each FunctionFS state change updates bound/enabled and
-reports the UDC state to `Hooks::usb_state`. The receive loop queues the 8 reads at
-start, then while the function is enabled and bound takes each transfer (the reader has
-already queued the next read), records it and hands it to the decoder; read errors are
+reports the UDC state to `Hooks::usb_state`. While the function is
+enabled and bound, the receive loop keeps 8 reads queued and takes each transfer (the reader
+has already queued the next read), records it and hands it to the decoder; read errors are
 resubmitted by `BulkReader` and logged at most every 5 s (ESHUTDOWN only with debug
 logging), decode errors arrive as device events and are logged by the pipeline. The
 keyboard LED monitor reads `hid.bkb`'s node on its own thread. On stop the receive loop
@@ -416,15 +429,16 @@ whose packets the armed read may hold without a completion; a part of one makes 
 process's first transfer fail to decode, and that process re-plugs the device so the host
 redraws, unless it was re-plugged less than 5 minutes ago, deciding under the same
 `/run/usbkvm-replug.lock` as the deploy's restarts; a whole small update stays unseen until
-the host draws there again). Then it freezes the HID controller (the last reports go along), takes the lock the
+the host draws there again). Then it freezes the HID controller (the last reports go along, once an agent has released the
+keys and buttons it holds, as the next process would not do it), takes the lock the
 control loop holds around each batch of ep0 events and the signal lock (`HANDOVER`), reads
-the FunctionFS state, writes the handover version, the HID reports, the part of a command the
-decoder carries (`Par::carry`) and `Device::save_state` (flag, decompression table, the
+the FunctionFS state, writes the handover version, the HID reports, the keyboard LEDs, whether
+agents are paused (`App::freeze`), the part of a command the decoder carries (`Par::carry`) and `Device::save_state` (flag, decompression table, the
 16 MiB memory, then the RAM and the applied mode) to a memfd, takes `SPAWN_LOCK` for writing
 (no nmcli or iw spawned then inherits the files) and calls `execve` on `/usr/bin/usbkvm` with
 the memfd, ep0 and ep1 inheritable and `USBKVM_RESUME` naming them with the FunctionFS state.
 The new process takes them in `main` before any thread starts, skips the ConfigFS setup, the
-descriptor writes and `--attach`, restores the HID reports and the device, hands the carried
+descriptor writes and `--attach`, restores the input state and the device, hands the carried
 bytes to its decoder before any transfer, queues the reads and only then serves HTTP: the
 function stays bound, so the host sees no re-plug. Signals (SIGTERM, SIGINT, SIGUSR1,
 SIGUSR2) are blocked in every thread and taken by one thread from a signalfd under the signal
@@ -449,8 +463,8 @@ for a daemon-reload) give the same process lines as the files on disk: every lin
 file read as systemd v257 reads it (comments first, one byte order mark, continued lines,
 blanks), each line with its section (a file with a carriage return or NUL byte compared
 whole), with the same service manager environment (`systemctl show-environment`, also
-recorded), no unit change waiting for a daemon-reload and neither an `EnvironmentFile` (also
-checked in systemd's parsed `EnvironmentFiles`) nor `PassEnvironment`;
+recorded), no unit change waiting for a daemon-reload and neither an `EnvironmentFile` nor
+`PassEnvironment` (as systemd parsed them);
 then it writes the request, sends SIGUSR2, waits for the status and switches the web UI to the
 `.next` link beside the daemon's `--web-dir`. Otherwise the reload fails and nothing changes.
 `usbkvm --self-test` runs the WebRTC cryptography once (a DTLS handshake in memory and the
@@ -464,8 +478,10 @@ service restart does not clear it; rebinding the dwc2 platform driver did once a
 oopsed the kernel the next time. `systemd/usbkvm-recover.timer` reboots the Pi (forced,
 without stopping services, which once hung on the wedged controller) after 30 s
 of "not attached" with a high-speed enumeration in the kernel log of the last 15 minutes (at most every 10 minutes;
-a Pi without a host is left alone). Windows has dropped the device by then, so it is a
-first plug, not a second re-plug. `systemd/usbkvm-watchdog.conf` arms the hardware
+a Pi without a host is left alone, and so is one whose service is stopped or whose USB was
+disconnected from the web UI, which `/run/usbkvm.detached` marks). Windows has dropped the device by then, so it is a
+first plug, not a second re-plug. `crates/usbkvm/tests/recover.rs` runs the unit's scripts on
+a temporary tree. `systemd/usbkvm-watchdog.conf` arms the hardware
 watchdog so a kernel hang resets the Pi.
 
 ## Video crate (`crates/video`)
@@ -476,7 +492,8 @@ ioctls, mmap and poll. libturbojpeg is linked statically from `libturbojpeg.a`
 `libturbojpeg.so`. The V4L2 encoder (`src/v4l2.rs`) declares the structs and ioctl
 numbers of `linux/videodev2.h` it uses, and a test pins their sizes, offsets and
 numbers to the arm64 kernel header; it handles the bcm2835 firmware quirks. On the
-Pi `video_bench hw` gives the numbers in `docs/results.md`. Off Linux the V4L2
+Pi `video_bench hw` gives the numbers in `docs/results.md` and `video_bench bars`
+shows which YCbCr matrix the firmware converts with. Off Linux the V4L2
 calls fail with `ENODEV`.
 
 ### Decoder side
@@ -505,7 +522,7 @@ call `publisher.on_frame_sync(&mut view)` on that thread with the lock held;
 after releasing it call `publisher.on_transfer_processed(ends_with_frame_sync,
 only_frame_sync)`. At a sync the publisher reads the device through the
 `&mut` it is lent while the decoder blocks in `on_frame_sync`, so the lock is
-never released mid-transfer (no condvar wait needed in the observer).
+never released mid-transfer.
 
 Wiring with `displaylink` in the `usbkvm` crate (local types for the orphan
 rule; `Device` and `FrameSource` are both foreign there):
@@ -534,9 +551,8 @@ impl SourceLock for DlLock {
     fn with_source(&self, f: &mut dyn FnMut(&mut dyn FrameSource)) { f(&mut View(&mut self.0.lock())) }
 }
 // displaylink::Observer for the publisher:
-fn frame_sync<'a>(&self, _: &'a SharedDevice, mut device: MutexGuard<'a, Device>) -> MutexGuard<'a, Device> {
-    self.publisher.on_frame_sync(&mut View(&mut device));
-    device
+fn frame_sync(&self, device: &mut Device) {
+    self.publisher.on_frame_sync(&mut View(device));
 }
 fn transfer_processed(&self, info: TransferInfo) {
     self.publisher.on_transfer_processed(info.ends_with_sync, info.only_sync);
@@ -591,8 +607,10 @@ from `written()`, with a full compare on `Written::All`, when more than half
 of the plane was written, with `always_full_diff`, and after a resize.
 `flush` also waits for a publish already running, so a screenshot shows the
 newest change.
-The decoder reports both flags with `displaylink::ends_with_frame_sync` and
-`only_frame_sync`.
+The decoder sets both flags once a transfer is applied, with
+`displaylink::ends_with_frame_sync` on what was applied and `only_frame_sync` on
+the whole stream (with any bytes carried into it); a sync that applies another
+mode is not sync-only.
 
 ### Encoders, streams and wire formats
 
@@ -608,22 +626,22 @@ pub struct EncoderSettings { pub quality: u8, pub subsampling: Subsampling, pub 
 pub enum JpegInput { Yuv, Rgbx }                // JpegInput::parse("yuv"|"rgbx")
 pub enum Subsampling { S444, S422, S420, Gray, S440 } // parse(), name() ("420", "Gray")
 pub struct JpegFrameEncoder;
-pub mod jpeg { Compressor::{new, compress_rgbx, compress_yuv_planes, max_len}, Decompressor::{new, header, decompress_rgbx}, buf_size }
+pub mod jpeg { Compressor::{new, compress_rgbx, compress_yuv_planes}, Decompressor::{new, header, decompress_rgbx}, buf_size }
 pub mod yuv { PlaneSizes, convert, rgb565_row_to_rgbx, rgb565_to_rgbx }
 pub mod v4l2 { V4l2Encoder::{is_available, open, begin_frame, pending_frame, finish_frame, encode}, V4l2Options, DEFAULT_DEVICE } // RGB565 to H.264
 
 pub struct RectStreamHub;                       // Clone; new(Arc<FrameStore>)
-impl RectStreamHub { pub fn subscribe(&self, EncoderSettings) -> RectSubscription; pub fn active_groups(&self) -> Vec<EncoderSettings>; }
+impl RectStreamHub { pub fn subscribe(&self, EncoderSettings) -> Option<RectSubscription>; /* None above 4 settings */ pub fn active_groups(&self) -> Vec<EncoderSettings>; }
 impl RectSubscription { pub fn next(&self) -> impl Future<Output = Option<RectPacket>>;
     pub fn next_blocking(&self, Option<Duration>) -> Option<Option<RectPacket>>; } // drop = leave
 pub struct H264Hub;                             // Clone; new(Arc<FrameStore>, H264Options { bitrate: 6_000_000, fps: 30, device })
 impl H264Hub { pub fn is_available(&self) -> bool; pub fn subscribe(&self) -> H264Subscription;
     pub fn request_key_frame(&self); pub fn viewers(&self) -> usize; }
 impl H264Subscription { pub fn next(&self) -> impl Future<Output = Option<H264Packet>>; pub fn next_blocking(..); }
-// RectPacket / H264Packet: Clone + AsRef<[u8]> + Deref<[u8]> (the exact bytes to write;
+// RectPacket / H264Packet: Clone + AsRef<[u8]> + Deref<[u8]> (the bytes to send;
 // Bytes::from_owner(packet) for hyper), source_timestamp(); H264Packet: key_frame(), sequence(), access_unit()
-pub mod wire { rect_header, h264_header, parse_rects, parse_h264, h264_nal_types }
-pub mod stats { pub fn take() -> VideoStats; pub fn peek() -> VideoStats } // counters, ns
+pub mod wire { rect_header, parse_rects, h264_nal_types }
+pub mod stats { pub fn totals() -> VideoStats } // counters since the start, ns
 pub mod sync { pub fn block_on(..); pub fn block_on_timeout(..) }
 pub mod synthetic { SyntheticSource } // FrameSource for tests and tools
 ```
@@ -631,15 +649,14 @@ pub mod synthetic { SyntheticSource } // FrameSource for tests and tools
 The encode threads ("rect stream", one per settings group; "h264 stream")
 are plain threads; `next()` futures work with any executor. Rect stream: one encode per change and group, one packet
 slot per viewer, skipped tiles re-sent with its next packet, a joining viewer
-gets the full screen. H.264: one encoder, frames on change and once a second
+gets the full screen, images of up to 4096 pixels use quality 95 or more and 4:4:4 (except gray). H.264: one encoder, frames on change and once a second
 while the screen stays still (browsers ask for a keyframe after 3 s without one), IDR on join/request/overflow (queue of 4) at most once per second,
 the next frame requested from the publisher while the VideoCore encodes, the
 encoder closed when the last viewer leaves, viewers ended after 3 failed
 encodes in a row.
 
 Wire bytes (unit-tested): rect records `u16 screenW, screenH, x, y; u32 len`
-then the JPEG; H.264 records `u16 w, h; u32 flags (bit 0 key); u32 len` then
-one Annex B access unit. `crates/webui/src/video/mjpeg.rs` drops the stream if one rect image exceeds
+then the JPEG. An H.264 packet is one Annex B access unit. `crates/webui/src/video/mjpeg.rs` drops the stream if one rect image exceeds
 8 MiB. At most `rects::MAX_GROUPS` (4) JPEG settings have an encode group at a time
 (each is a thread and an encoder); `/kvm/screen.mjpeg` answers 503 for a fifth.
 
@@ -686,7 +703,7 @@ Pi results of `examples/video_bench.rs` and the replay runs are in
   publisher, encoders, HTTP, agent API, web) from a recording instead of USB, on
   any port and without touching the gadget, so the web UI and API can be tested
   end to end on the Pi next to the live service, in a Linux container or on macOS.
-- Wire formats: the rect stream, H.264 frames, events and JSON bodies are
+- Wire formats: the rect stream, events and JSON bodies are
   unit-tested (`video/src/wire.rs`, `usbkvm/tests`), and the web UI uses the same Rust
   structs (`usbkvm-api`).
 - WebRTC: `usbkvm/tests/webrtc.rs` runs a str0m client against the daemon over UDP on
@@ -694,7 +711,10 @@ Pi results of `examples/video_bench.rs` and the replay runs are in
   with playout delay 0 and that the session ends with its request.
 - USB: ConfigFS and FunctionFS setup is tested on the Pi with
   `usbg/examples/rstest.rs`, a second gadget that is never bound to the UDC.
-- Live: one deploy, after a Windows reboot, with `cargo xtask deploy`.
+- Deploy scripts: `cargo test -p xtask -- --ignored` runs what `cargo xtask deploy` runs on
+  the Pi in a container with a fake daemon and systemctl (`xtask/src/deploy/fake_pi.sh`).
+- Live: `cargo xtask deploy`, which restarts the daemon in place, or re-plugs USB once, at
+  least 5 minutes after the last time, and waits for the host to take the display.
 
 ## Build
 
@@ -703,11 +723,12 @@ context is the repository minus `.dockerignore`): a stage on the build machine's
 `target/web` (the wasm32 target and the wasm-bindgen CLI of the version in `Cargo.lock`), a
 Rust stage (arm64, glibc 2.36, `-C target-cpu=cortex-a53`) builds the
 `usbkvm` binary with static libturbojpeg and checks that it links nothing beyond
-glibc and libgcc. `cargo xtask deploy` runs that build and installs it after `usbkvm --self-test` passed on the
+glibc and libgcc. Both stages keep compiled dependencies in BuildKit's cache and rebuild the
+workspace's own crates every time. `cargo xtask deploy` runs that build and installs it after `usbkvm --self-test` passed on the
 Pi, and restarts in place (`systemctl reload`). When the reload fails it restarts the service
 (a re-plug, at most every 5 minutes: it waits until then). The build saved for `--rollback`
-is the running one, with the unit it started with (`/run/usbkvm.service`) and the web UI it
-serves; a daemon whose start left no such copy (an older unit, or unit edits not loaded)
+is the running one, with the unit it started with (`/run/usbkvm.service`) and the web UI
+published with `--web` it serves, if any (a binary deploy goes back to the embedded one); a daemon whose start left no such copy (an older unit, or unit edits not loaded)
 leaves the saved pair as it is. `cargo xtask deploy --rollback` restores the previous build saved on the Pi the
 same way.
 

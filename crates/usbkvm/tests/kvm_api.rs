@@ -185,7 +185,7 @@ async fn pointer_events() {
 
     let (status, _, _) = s.post_json("/kvm/pointer", r#"{"type":"AbsoluteMouse","events":[{"x":32,"y":24,"left":true},{"left":false,"wheel":-2}]}"#).await;
     assert_eq!(status, StatusCode::NO_CONTENT);
-    assert_eq!(s.hid.take(HidFunction::AbsoluteMouse), vec![vec![1, 1, 0xFF, 0x3F, 0xFF, 0x3F], vec![1, 0, 0xFF, 0x3F, 0xFF, 0x3F], vec![2, 0xFE]]);
+    assert_eq!(s.hid.take(HidFunction::AbsoluteMouse), vec![vec![1, 1, 0xFF, 0x40, 0x54, 0x41], vec![1, 0, 0xFF, 0x40, 0x54, 0x41], vec![2, 0xFE]]);
 
     // Switching to the relative mouse re-plugs the device: refused while the host uses the display.
     let (status, _, body) = s.post_json("/kvm/pointer", r#"{"type":"BootMouse","events":[{"x":-3,"y":2,"right":true}]}"#).await;
@@ -528,9 +528,10 @@ const FAKE_NMCLI: &str = r#"#!/bin/sh
 d=$(dirname "$0")
 echo "$*" >> "$d/calls"
 case "$*" in
-"-t -f NAME,UUID,TYPE,ACTIVE connection show") cat "$d/list" ;;
-"-t -g 802-11-wireless.ssid connection show uuid "*) u=$7; grep "^$u " "$d/ssids" | cut -d' ' -f2- ;;
-"connection add "*) n=$(wc -l < "$d/list" | tr -d ' '); echo "$6:u$n:802-11-wireless:no" >> "$d/list"; echo "u$n $6" >> "$d/ssids" ;;
+"-t -f NAME,UUID,TYPE,STATE connection show") cat "$d/list" ;;
+"-t -f connection.uuid,802-11-wireless.ssid connection show uuid "*) shift 5
+  while [ $# -gt 0 ]; do echo "connection.uuid:$2"; echo "802-11-wireless.ssid:$(grep "^$2 " "$d/ssids" | cut -d' ' -f2-)"; echo; shift 2; done ;;
+"connection add "*) n=$(wc -l < "$d/list" | tr -d ' '); echo "$6:u$n:802-11-wireless:" >> "$d/list"; echo "u$n $6" >> "$d/ssids" ;;
 "connection delete uuid "*) grep -v ":$4:" "$d/list" > "$d/l2"; mv "$d/l2" "$d/list" ;;
 *) echo "unexpected: $*" >&2; exit 2 ;;
 esac
@@ -544,8 +545,8 @@ async fn wifi_networks_are_added_and_removed_but_not_the_last_link() {
     let nmcli = dir.join("nmcli");
     std::fs::write(&nmcli, FAKE_NMCLI).unwrap();
     std::fs::set_permissions(&nmcli, std::fs::Permissions::from_mode(0o755)).unwrap();
-    std::fs::write(dir.join("list"), "Wired:u0:802-3-ethernet:no\nUpstairs:u1:802-11-wireless:yes\nusbkvm-setup:u9:802-11-wireless:no\n").unwrap();
-    std::fs::write(dir.join("ssids"), "u1 Upstairs\\:5G\n").unwrap();
+    std::fs::write(dir.join("list"), "Wired:u0:802-3-ethernet:\nUpstairs:u1:802-11-wireless:activated\nusbkvm-setup:u9:802-11-wireless:\n").unwrap();
+    std::fs::write(dir.join("ssids"), "u1 Upstairs:5G\n").unwrap();
     let s = TestServer::start(&["-l", "127.0.0.1:0", "--nmcli", nmcli.to_str().unwrap()]).await;
 
     let (status, _, body) = s.get("/kvm/wifi").await;
@@ -563,6 +564,10 @@ async fn wifi_networks_are_added_and_removed_but_not_the_last_link() {
         calls.contains("connection add type wifi con-name Home ssid Home connection.autoconnect yes wifi-sec.key-mgmt wpa-psk wifi-sec.psk 12345678\n"),
         "{calls}"
     );
+    // Two nmcli runs list them all, however many are saved.
+    s.get("/kvm/wifi").await;
+    let listed = std::fs::read_to_string(dir.join("calls")).unwrap()[calls.len()..].to_owned();
+    assert_eq!(listed.lines().count(), 2, "{listed}");
     let (status, _, body) = s.post_json("/kvm/wifi/add", r#"{"ssid":"Home","password":"otherpass"}"#).await;
     assert_eq!((status, text(&body).as_str()), (StatusCode::CONFLICT, "'Home' is saved already; remove it first to change its password"));
 

@@ -213,3 +213,23 @@ pub fn block_on<F: Future>(future: F) -> F::Output {
         None => unreachable!("no timeout"),
     }
 }
+
+/// A waker that remembers being woken.
+#[cfg(test)]
+#[derive(Default)]
+pub(crate) struct Woken(std::sync::atomic::AtomicBool);
+
+#[cfg(test)]
+impl Woken {
+    /// Whether it was woken since the last call.
+    pub(crate) fn take(&self) -> bool {
+        self.0.swap(false, std::sync::atomic::Ordering::AcqRel)
+    }
+}
+
+#[cfg(test)]
+impl Wake for Woken {
+    fn wake(self: Arc<Self>) {
+        self.0.store(true, std::sync::atomic::Ordering::Release);
+    }
+}

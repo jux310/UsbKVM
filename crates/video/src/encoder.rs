@@ -1,6 +1,6 @@
 //! Image encoders for the viewers and their settings.
 
-use crate::jpeg::{Compressor, Subsampling};
+use crate::jpeg::{Compressor, Subsampling, buf_size};
 use crate::yuv::{self, PlaneSizes};
 use std::io;
 
@@ -71,22 +71,33 @@ impl EncoderSettings {
     }
 }
 
-// Small rectangles (a typed character, the cursor) are cheap: encode them losslessly
-// enough that text does not smear.
+// Small rectangles (a typed character, the cursor) are cheap: encode them well enough that
+// text does not smear, with full chroma resolution, since coloured strokes are a pixel or
+// two wide.
 const SMALL_IMAGE_PIXELS: usize = 4096;
-const SMALL_IMAGE_QUALITY: i32 = 100;
+const SMALL_IMAGE_QUALITY: i32 = 95;
 
 /// libjpeg-turbo encoder for RGB565 images, through YCbCr planes or RGBX.
 pub struct JpegFrameEncoder {
     compressor: Compressor,
-    input: JpegInput,
+    settings: EncoderSettings,
     scratch: Vec<u8>,
 }
 
 impl JpegFrameEncoder {
     pub fn new(settings: EncoderSettings) -> io::Result<JpegFrameEncoder> {
         let settings = settings.normalize();
-        Ok(JpegFrameEncoder { compressor: Compressor::new(settings.quality.into(), settings.subsampling)?, input: settings.input, scratch: Vec::new() })
+        Ok(JpegFrameEncoder { compressor: Compressor::new(settings.quality.into(), settings.subsampling)?, settings, scratch: Vec::new() })
+    }
+
+    // Quality and subsampling of a width x height image.
+    fn image_settings(&self, width: usize, height: usize) -> (i32, Subsampling) {
+        let EncoderSettings { quality, subsampling, .. } = self.settings;
+        if width * height > SMALL_IMAGE_PIXELS {
+            (quality.into(), subsampling)
+        } else {
+            (SMALL_IMAGE_QUALITY.max(quality.into()), if subsampling == Subsampling::Gray { subsampling } else { Subsampling::S444 })
+        }
     }
 }
 
@@ -96,17 +107,17 @@ impl FrameEncoder for JpegFrameEncoder {
     }
 
     fn max_encoded_len(&self, width: usize, height: usize) -> usize {
-        self.compressor.max_len(width, height)
+        buf_size(width, height, self.image_settings(width, height).1)
     }
 
     fn encode(&mut self, pixels: &[u16], width: usize, height: usize, stride: usize, out: &mut Vec<u8>) -> io::Result<usize> {
         if width == 0 || height == 0 || stride < width || pixels.len() < (height - 1) * stride + width {
             return Err(io::Error::new(io::ErrorKind::InvalidInput, "bad image geometry"));
         }
-        let quality = (width * height <= SMALL_IMAGE_PIXELS).then_some(SMALL_IMAGE_QUALITY);
+        let (quality, subsampling) = self.image_settings(width, height);
+        self.compressor.subsampling = subsampling;
 
-        if self.input == JpegInput::Yuv {
-            let subsampling = self.compressor.subsampling;
+        if self.settings.input == JpegInput::Yuv {
             let sizes = PlaneSizes::new(width, height, subsampling);
             let (luma, chroma) = (sizes.luma_len(), sizes.chroma_len());
             let mut scratch = std::mem::take(&mut self.scratch);
@@ -117,7 +128,7 @@ impl FrameEncoder for JpegFrameEncoder {
             let (cb, rest) = rest.split_at_mut(chroma);
             let cr = &mut rest[..chroma];
             yuv::convert(pixels, width, height, stride, subsampling, y, sizes.luma_width, cb, cr, sizes.chroma_width);
-            let result = self.compressor.compress_yuv_planes(y, sizes.luma_width, cb, cr, sizes.chroma_width, width, height, out, quality);
+            let result = self.compressor.compress_yuv_planes(y, sizes.luma_width, cb, cr, sizes.chroma_width, width, height, out, Some(quality));
             self.scratch = scratch;
             result
         } else {
@@ -129,7 +140,7 @@ impl FrameEncoder for JpegFrameEncoder {
             for row in 0..height {
                 yuv::rgb565_row_to_rgbx(&pixels[row * stride..][..width], &mut scratch[row * pitch..]);
             }
-            let result = self.compressor.compress_rgbx(&scratch[..pitch * height], width, pitch, height, out, quality);
+            let result = self.compressor.compress_rgbx(&scratch[..pitch * height], width, pitch, height, out, Some(quality));
             self.scratch = scratch;
             result
         }
@@ -212,7 +223,7 @@ mod tests {
     }
 
     #[test]
-    fn small_images_use_top_quality() {
+    fn small_images_use_a_high_quality() {
         let px = gradient(64, 64);
         let mut e = JpegFrameEncoder::new(EncoderSettings { quality: 10, ..EncoderSettings::default() }).unwrap();
         let mut small = Vec::new();
@@ -220,7 +231,28 @@ mod tests {
         let mut large = Vec::new();
         let big = gradient(65, 64);
         e.encode(&big, 65, 64, 65, &mut large).unwrap();
-        // 64x64 = 4096 pixels is at quality 100; 65x64 at quality 10.
+        // 64x64 = 4096 pixels is at the small image quality; 65x64 at quality 10.
         assert!(psnr(&px, 64, 64, &small) > psnr(&big, 65, 64, &large) + 5.0);
+    }
+
+    // Small images keep the colour of thin strokes, whatever the stream's subsampling.
+    #[test]
+    fn small_images_keep_coloured_text() {
+        // Three-pixel dark red checks on white.
+        let px: Vec<u16> = (0..64 * 64).map(|i| if (i % 64 / 3 + i / 64 / 3) % 3 == 0 { 0xc000 } else { 0xffff }).collect();
+        for subsampling in [Subsampling::S420, Subsampling::S422, Subsampling::S440] {
+            let mut e = JpegFrameEncoder::new(EncoderSettings { subsampling, ..EncoderSettings::default() }).unwrap();
+            let mut out = Vec::new();
+            let length = e.encode(&px, 64, 64, 64, &mut out).unwrap();
+            assert!(length <= e.max_encoded_len(64, 64));
+            let db = psnr(&px, 64, 64, &out);
+            assert!(db > 34.0, "{subsampling:?}: {db:.1} dB, {length} bytes");
+        }
+
+        // Except in a gray stream: they would be the only colour in it.
+        let mut e = JpegFrameEncoder::new(EncoderSettings { subsampling: Subsampling::Gray, ..EncoderSettings::default() }).unwrap();
+        let mut out = Vec::new();
+        e.encode(&px, 64, 64, 64, &mut out).unwrap();
+        assert_eq!(Decompressor::new().unwrap().header(&out).unwrap().subsampling, Some(Subsampling::Gray));
     }
 }

@@ -2,7 +2,6 @@
 
 use std::collections::VecDeque;
 use std::sync::Mutex;
-use std::time::{Duration, Instant};
 
 use base64::Engine;
 use serde_json::{Map, Value, json};
@@ -35,7 +34,6 @@ screen as screenshots and send it keyboard and mouse input.
   when it is in range and no other one is connected.
 ";
 
-const INPUT_MAYBE_SENT: &str = "the input may have reached the computer. Take a screenshot before retrying.";
 const WIFI_MAYBE_SENT: &str = "the change may have been made. Call wifi_networks before retrying.";
 
 const READ_ONLY_INSTRUCTIONS: &str = "\
@@ -49,13 +47,26 @@ const DEFAULT_TIMEOUT_MS: i64 = 5000;
 const CROP_PADDING: i64 = 32;
 /// expect_unchanged watches this far around the points an action uses.
 const EXPECT_PADDING: i64 = 64;
-/// A zoom is a full-resolution PNG: at most this many screen pixels (the Pi encodes it).
+/// A zoom is a full-resolution PNG: at most this many screen pixels (the Pi encodes it), and
+/// this many on a side: a model may shrink a longer image, and then its coordinates are off.
 const MAX_ZOOM_PIXELS: i64 = 960 * 600;
+const MAX_ZOOM_SIDE: i64 = 1280;
 const MAX_SHOTS: usize = 32;
-/// The daemon's agent API additions are rechecked now and then: it can be rolled back.
-const CAPABILITY_TTL: Duration = Duration::from_secs(30);
+const DISPLAY_OFF: &str = "the host is not using the UsbKVM display: what it shows may be old, and input can work without changing it";
 
-type ToolResult = Result<Vec<Value>, String>;
+/// What a tool returns: MCP content, and the id of the image in it.
+struct Content {
+    items: Vec<Value>,
+    shot: Option<String>,
+}
+
+type ToolResult = Result<Content, String>;
+
+/// The result of a tool call, to send to the client and then pass to [`Server::seen`].
+pub struct Answer {
+    pub result: Value,
+    shot: Option<String>,
+}
 
 /// Geometry of a screenshot handed to the agent.
 #[derive(Clone, Debug, PartialEq)]
@@ -68,7 +79,7 @@ struct Shot {
     screen: (i64, i64),
     seq: i64,
     /// The daemon instance seq belongs to (frame numbers restart with the daemon).
-    instance: Option<String>,
+    instance: String,
 }
 
 fn num(v: f64) -> String {
@@ -114,7 +125,10 @@ impl Shot {
         meta.insert("region".into(), json!(self.region));
         meta.insert("screen".into(), json!([self.screen.0, self.screen.1]));
         if !self.full_screen() {
-            meta.insert("note".into(), json!("a part of the screen: coordinates in it are relative to this image"));
+            meta.insert(
+                "note".into(),
+                json!("a part of the screen, and now the default frame for coordinates: pass screenshot_id to use those of an earlier image"),
+            );
         }
         meta
     }
@@ -123,34 +137,27 @@ impl Shot {
 #[derive(Default)]
 struct Shots {
     shots: VecDeque<Shot>,
-    last_full: Option<String>,
+    /// The image the agent received last.
+    latest: Option<String>,
     next_id: u64,
 }
 
 impl Shots {
-    fn remember(&mut self, width: f64, height: f64, region: [i64; 4], screen: (i64, i64), seq: i64, instance: Option<String>) -> Shot {
+    fn remember(&mut self, width: f64, height: f64, region: [i64; 4], screen: (i64, i64), seq: i64, instance: String) -> Shot {
         self.next_id += 1;
         let shot = Shot { id: format!("s{}", self.next_id), width, height, region, screen, seq, instance };
         self.shots.push_back(shot.clone());
         while self.shots.len() > MAX_SHOTS {
             self.shots.pop_front();
         }
-        if shot.full_screen() {
-            self.last_full = Some(shot.id.clone());
-        }
         shot
     }
 
-    fn get(&self, id: &str) -> Option<&Shot> {
-        self.shots.iter().find(|s| s.id == id)
-    }
-
-    /// The screenshot coordinates refer to: the named one, or the most recent image.
+    /// The screenshot coordinates refer to: the named one ([`Server::name_frame`] names the
+    /// most recent image when the agent did not).
     fn reference(&self, screenshot_id: Option<&str>) -> Result<Shot, String> {
-        match screenshot_id {
-            Some(key) => self.get(key).cloned().ok_or_else(|| format!("unknown or expired screenshot_id {key:?}; take a new screenshot")),
-            None => self.shots.back().cloned().ok_or_else(|| "take a screenshot first: mouse coordinates refer to a screenshot".into()),
-        }
+        let id = screenshot_id.ok_or("take a screenshot first: mouse coordinates refer to a screenshot")?;
+        self.shots.iter().find(|s| s.id == id).cloned().ok_or_else(|| format!("unknown or expired screenshot_id {id:?}; take a new screenshot"))
     }
 }
 
@@ -220,8 +227,6 @@ struct Batch {
     screenshot_id: Option<String>,
     release_held: bool,
     expect_unchanged: bool,
-    scale: Option<f64>,
-    origin: Option<Vec<f64>>,
 }
 
 impl Batch {
@@ -235,8 +240,6 @@ impl Batch {
             screenshot_id: None,
             release_held: false,
             expect_unchanged: false,
-            scale: None,
-            origin: None,
         }
     }
 
@@ -253,23 +256,22 @@ pub struct Server {
     client: Client,
     read_only: bool,
     shots: Mutex<Shots>,
-    /// Whether the daemon has this server's agent API additions, and when that was checked.
-    current_api: Mutex<Option<(bool, Instant)>>,
 }
 
-fn text(value: &Value) -> Vec<Value> {
-    vec![json!({"type": "text", "text": value.to_string()})]
+fn text(value: &Value) -> Content {
+    Content { items: vec![json!({"type": "text", "text": value.to_string()})], shot: None }
 }
 
-fn image(data: &[u8], format: &str, meta: &Value) -> Vec<Value> {
-    vec![
+fn image(data: &[u8], format: &str, shot: Shot, meta: &Value) -> Content {
+    let items = vec![
         json!({
             "type": "image",
             "data": base64::engine::general_purpose::STANDARD.encode(data),
             "mimeType": if format == "png" { "image/png" } else { "image/jpeg" },
         }),
         json!({"type": "text", "text": meta.to_string()}),
-    ]
+    ];
+    Content { items, shot: Some(shot.id) }
 }
 
 fn region_param(region: &[f64]) -> Result<String, String> {
@@ -284,9 +286,31 @@ fn pair(header: Option<&str>, separator: char) -> Option<(i64, i64)> {
     Some((a.trim().parse().ok()?, b.trim().parse().ok()?))
 }
 
+/// Whether the host's display is off, from the `display_enabled` of an answer, which only
+/// stays in it as a warning.
+fn display_off(result: &mut Map<String, Value>) -> bool {
+    let off = result.remove("display_enabled") == Some(Value::Bool(false));
+    if off {
+        result.insert("warning".into(), json!(DISPLAY_OFF));
+    }
+    off
+}
+
+/// The padded box around the changes when it is at most a third of the screen.
+fn crop(rects: &[[i64; 4]], (sw, sh): (i64, i64)) -> Option<[i64; 4]> {
+    let x0 = (rects.iter().map(|r| r[0]).min()? - CROP_PADDING).max(0);
+    let y0 = (rects.iter().map(|r| r[1]).min()? - CROP_PADDING).max(0);
+    let x1 = (rects.iter().map(|r| r[0] + r[2]).max()? + CROP_PADDING).min(sw);
+    let y1 = (rects.iter().map(|r| r[1] + r[3]).max()? + CROP_PADDING).min(sh);
+    if x1 <= x0 || y1 <= y0 || (x1 - x0) * (y1 - y0) * 3 > sw * sh {
+        return None;
+    }
+    Some([x0, y0, x1 - x0, y1 - y0])
+}
+
 impl Server {
     pub fn new(client: Client, read_only: bool) -> Self {
-        Server { client, read_only, shots: Mutex::default(), current_api: Mutex::default() }
+        Server { client, read_only, shots: Mutex::default() }
     }
 
     fn shots(&self) -> std::sync::MutexGuard<'_, Shots> {
@@ -301,15 +325,67 @@ impl Server {
         definitions().into_iter().filter(|t| !self.read_only || t.read_only).map(|t| t.json()).collect()
     }
 
-    /// Runs a tool: its content, with `isError` for a failure the agent should read.
-    pub fn call(&self, name: &str, arguments: &Value) -> Result<Value, (i64, String)> {
-        let known = definitions().into_iter().find(|t| t.name == name && (!self.read_only || t.read_only));
-        if known.is_none() {
-            return Err((-32602, format!("unknown tool: {name}")));
+    fn tool(&self, name: &str) -> Option<Tool> {
+        definitions().into_iter().find(|t| t.name == name && (!self.read_only || t.read_only))
+    }
+
+    /// Whether the tool changes something, so its calls run in order.
+    pub fn is_input(&self, name: &str) -> bool {
+        self.tool(name).is_some_and(|t| !t.read_only)
+    }
+
+    /// Fills in the `screenshot_id` a call left out: the image the agent received last. To be
+    /// done when the call arrives: by the time it runs, another call sent with it can have
+    /// returned an image that its coordinates do not come from.
+    pub fn name_frame(&self, name: &str, arguments: &mut Value) {
+        if let Value::Object(arguments) = arguments
+            && arguments.get("screenshot_id").is_none_or(Value::is_null)
+            && self.tool(name).is_some_and(|t| t.properties.get("screenshot_id").is_some())
+            && let Some(latest) = &self.shots().latest
+        {
+            arguments.insert("screenshot_id".into(), json!(latest));
         }
+    }
+
+    /// The agent receives this answer: its image is now the default frame. One that is never
+    /// sent (a cancelled call) is not.
+    pub fn seen(&self, answer: &Answer) {
+        if let Some(shot) = &answer.shot {
+            self.shots().latest = Some(shot.clone());
+        }
+    }
+
+    /// See [`Client::start_input`].
+    pub fn start_input(&self) {
+        self.client.start_input();
+    }
+
+    /// See [`Client::stop_input`]. A change to the Wi-Fi networks is not stopped halfway.
+    pub fn stop_input(&self) {
+        self.client.stop_input();
+    }
+
+    /// Runs a tool: its content, with `isError` for a failure the agent should read.
+    pub fn call(&self, name: &str, arguments: &Value) -> Result<Answer, (i64, String)> {
+        let Some(tool) = self.tool(name) else {
+            return Err((-32602, format!("unknown tool: {name}")));
+        };
+        Ok(match self.run(&tool, arguments) {
+            Ok(content) => Answer { result: json!({"content": content.items, "isError": false}), shot: content.shot },
+            Err(message) => Answer { result: json!({"content": [{"type": "text", "text": message}], "isError": true}), shot: None },
+        })
+    }
+
+    fn run(&self, tool: &Tool, arguments: &Value) -> ToolResult {
         let empty = Map::new();
-        let args = Args(arguments.as_object().unwrap_or(&empty));
-        let result = match name {
+        let args = match arguments {
+            Value::Object(arguments) => arguments,
+            Value::Null => &empty,
+            _ => return Err("the arguments must be an object".into()),
+        };
+        tool.check_names(args)?;
+        let args = Args(args);
+        match tool.name {
             "screenshot" => self.screenshot_tool(&args),
             "zoom" => self.zoom(&args),
             "wait_for_change" => self.wait_for_change(&args),
@@ -326,11 +402,7 @@ impl Server {
             "wifi_add" => self.wifi_add(&args),
             "wifi_remove" => self.wifi_remove(&args),
             _ => unreachable!(),
-        };
-        Ok(match result {
-            Ok(content) => json!({"content": content, "isError": false}),
-            Err(message) => json!({"content": [{"type": "text", "text": message}], "isError": true}),
-        })
+        }
     }
 
     fn wifi_add(&self, args: &Args) -> ToolResult {
@@ -365,41 +437,21 @@ impl Server {
         let screen = pair(response.header("X-Screen-Size"), 'x').ok_or_else(|| bad("X-Screen-Size"))?;
         let region: Vec<i64> = response.header("X-Region").unwrap_or_default().split(',').filter_map(|v| v.trim().parse().ok()).collect();
         let region: [i64; 4] = region.try_into().map_err(|_| bad("X-Region"))?;
-        let (width, height) = match pair(response.header("X-Image-Size"), 'x') {
-            Some((w, h)) => (w as f64, h as f64),
-            None => {
-                // An older daemon: the size from the scale, rounded as it does.
-                let scale: f64 = response.header("X-Scale").and_then(|s| s.parse().ok()).ok_or_else(|| bad("X-Scale"))?;
-                let width = (region[2] as f64 * scale).round();
-                (width, (region[3] as f64 * width / region[2] as f64).round().max(1.0))
-            }
-        };
+        let (width, height) = pair(response.header("X-Image-Size"), 'x').ok_or_else(|| bad("X-Image-Size"))?;
         let seq = response.header("X-Frame-Seq").and_then(|s| s.parse().ok()).ok_or_else(|| bad("X-Frame-Seq"))?;
-        let shot = self.shots().remember(width, height, region, screen, seq, response.header("X-Instance").map(str::to_owned));
+        let instance = response.header("X-Instance").ok_or_else(|| bad("X-Instance"))?.to_owned();
+        let shot = self.shots().remember(width as f64, height as f64, region, screen, seq, instance);
         let mut meta = shot.meta();
         if let Some(ms) = response.header("X-Last-Change-Ms").and_then(|s| s.parse::<i64>().ok()) {
             meta.insert("last_change_ms".into(), json!(ms));
         }
         if response.header("X-Display-Enabled") == Some("0") {
-            meta.insert("warning".into(), json!("the host is not using the UsbKVM display: this image may be old"));
+            meta.insert("warning".into(), json!(DISPLAY_OFF));
         }
         if let Some((key, value)) = extra {
             meta.insert(key.into(), value);
         }
-        Ok(image(&response.body, format, &Value::Object(meta)))
-    }
-
-    /// Whether the daemon has the newer agent API options (an older one rejects them).
-    fn daemon_is_current(&self) -> Result<bool, String> {
-        let mut cached = self.current_api.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some((current, at)) = *cached
-            && at.elapsed() < CAPABILITY_TTL
-        {
-            return Ok(current);
-        }
-        let current = self.client.get(&format!("{AGENT}/info"), &[])?.json()?.get("instance").is_some();
-        *cached = Some((current, Instant::now()));
-        Ok(current)
+        Ok(image(&response.body, format, shot, &Value::Object(meta)))
     }
 
     fn act(&self, actions: Vec<Value>, batch: Batch) -> ToolResult {
@@ -413,27 +465,10 @@ impl Server {
             .collect::<Result<_, _>>()?;
         let present = |a: &Map<String, Value>, k: &str| a.get(k).is_some_and(|v| !v.is_null());
         let uses_points = actions.iter().any(|a| POINT_KEYS.iter().any(|(kx, ky)| present(a, kx) || present(a, ky)));
-        if batch.origin.is_some() && batch.scale.is_none() {
-            return Err("origin goes with scale; with screenshot_id the server knows the origin".into());
-        }
-        let current = self.daemon_is_current()?;
-        if !current && (batch.release_held || batch.expect_unchanged || batch.watch_region.is_some() || actions.iter().any(|a| a.contains_key("modifiers"))) {
-            return Err("modifiers, release_held, expect_unchanged and watch_region need a newer UsbKVM daemon".into());
-        }
         let mut body = Map::new();
-        if let Some(scale) = batch.scale {
-            // Legacy: the caller gives the coordinate frame itself.
-            body.insert("scale".into(), json!(scale));
-            if let Some(origin) = &batch.origin {
-                body.insert("origin".into(), json!(origin));
-            }
-            if batch.watch_region.is_some() || batch.expect_unchanged {
-                return Err("watch_region and expect_unchanged need screenshot_id coordinates, not scale".into());
-            }
-        }
         let mut reference = None;
         let mut points = Vec::new();
-        if batch.scale.is_none() && (uses_points || batch.watch_region.is_some() || batch.expect_unchanged) {
+        if uses_points || batch.watch_region.is_some() || batch.expect_unchanged {
             let shot = self.shots().reference(batch.screenshot_id.as_deref())?;
             for action in &mut actions {
                 for (kx, ky) in POINT_KEYS {
@@ -458,11 +493,7 @@ impl Server {
             // Only around the points the actions use: a clock or a caret elsewhere is no
             // reason to refuse.
             let shot = reference.as_ref().expect("a reference with expect_unchanged");
-            let Some(instance) = &shot.instance else {
-                // Taken from an older daemon (or before a restart): its frame number means nothing now.
-                return Err(format!("screenshot {} has no daemon instance; take a new screenshot to use expect_unchanged", shot.id));
-            };
-            let mut expect = json!({"since": shot.seq, "instance": instance});
+            let mut expect = json!({"since": shot.seq, "instance": shot.instance});
             if !points.is_empty() {
                 let (sw, sh) = shot.screen;
                 let x0 = (points.iter().map(|p| p.0).fold(f64::MAX, f64::min) as i64 - EXPECT_PADDING).max(0);
@@ -485,19 +516,20 @@ impl Server {
                 let shot = reference.as_ref().expect("a reference with watch_region");
                 after["watch_region"] = json!(shot.rect_to_screen(watch, "watch_region")?);
             }
-            if batch.mode == Mode::Auto && current {
+            if batch.mode == Mode::Auto {
                 after["crop_to_changes"] = json!(true);
                 after["omit_unchanged"] = json!(true);
             }
             body.insert("screenshot_after".into(), after);
         }
 
-        let mut result = match self.client.post(&format!("{AGENT}/actions"), &Value::Object(body), INPUT_MAYBE_SENT)?.json()? {
+        let mut result = match self.client.post_input(&Value::Object(body))?.json()? {
             Value::Object(result) => result,
             other => return Err(format!("UsbKVM sent an unexpected answer: {other}")),
         };
+        let display_off = display_off(&mut result);
         let Some(Value::Object(mut shot)) = result.remove("screenshot") else {
-            if batch.mode == Mode::Auto && result.get("changed") == Some(&json!(false)) {
+            if !display_off && batch.mode == Mode::Auto && result.get("changed") == Some(&json!(false)) {
                 result.insert("note".into(), json!("the screen did not change"));
             }
             return Ok(text(&Value::Object(result)));
@@ -506,28 +538,17 @@ impl Server {
         let data = base64::engine::general_purpose::STANDARD.decode(data).map_err(|e| format!("UsbKVM sent an invalid image: {e}"))?;
         let int_list = |v: Option<&Value>| v.and_then(Value::as_array).map(|a| a.iter().filter_map(Value::as_i64).collect::<Vec<_>>()).unwrap_or_default();
         let region: [i64; 4] = int_list(shot.get("region")).try_into().map_err(|_| "UsbKVM sent a screenshot without its region".to_string())?;
-        let info = {
-            let mut shots = self.shots();
-            let screen = match int_list(shot.get("screen")).as_slice() {
-                [w, h] => (*w, *h),
-                _ => shots.shots.back().map(|s| s.screen).unwrap_or((region[2], region[3])),
-            };
-            let size = |key: &str| shot.get(key).and_then(Value::as_f64).unwrap_or_default();
-            shots.remember(
-                size("width"),
-                size("height"),
-                region,
-                screen,
-                shot.get("seq").and_then(Value::as_i64).unwrap_or_default(),
-                shot.get("instance").and_then(Value::as_str).map(str::to_owned),
-            )
-        };
+        let [w, h]: [i64; 2] = int_list(shot.get("screen")).try_into().map_err(|_| "UsbKVM sent a screenshot without the screen size".to_string())?;
+        let size = |key: &str| shot.get(key).and_then(Value::as_f64).unwrap_or_default();
+        let seq = shot.get("seq").and_then(Value::as_i64).unwrap_or_default();
+        let instance = shot.get("instance").and_then(Value::as_str).unwrap_or_default().to_owned();
+        let info = self.shots().remember(size("width"), size("height"), region, (w, h), seq, instance);
         let mut meta = info.meta();
         meta.insert("changed".into(), shot.get("changed").cloned().unwrap_or(Value::Null));
         meta.insert("timed_out".into(), shot.get("timed_out").cloned().unwrap_or(Value::Null));
         result.insert("screenshot".into(), Value::Object(meta));
         let format = shot.get("format").and_then(Value::as_str).unwrap_or("jpeg").to_owned();
-        Ok(image(&data, &format, &Value::Object(result)))
+        Ok(image(&data, &format, info, &Value::Object(result)))
     }
 
     // ---- tools ----
@@ -544,9 +565,9 @@ impl Server {
         let reference = self.shots().reference(args.str("screenshot_id")?)?;
         let rect = [args.req_f64("x")?, args.req_f64("y")?, args.req_f64("width")?, args.req_f64("height")?];
         let region = reference.rect_to_screen(&rect, "the zoom area")?;
-        if region[2] * region[3] > MAX_ZOOM_PIXELS {
+        if region[2] * region[3] > MAX_ZOOM_PIXELS || region[2].max(region[3]) > MAX_ZOOM_SIDE {
             return Err(format!(
-                "the zoom area is {}x{} screen pixels; zoom into a smaller part (at most about 960x600), or use screenshot for an overview",
+                "the zoom area is {}x{} screen pixels; zoom into a smaller part (at most about 960x600, and {MAX_ZOOM_SIDE} on a side), or use screenshot for an overview",
                 region[2], region[3]
             ));
         }
@@ -566,10 +587,14 @@ impl Server {
         if let Some(region) = &region {
             query.push(("region", region_param(region)?));
         }
-        let result = self.client.get(&format!("{AGENT}/wait"), &query)?.json()?;
+        let Value::Object(mut result) = self.client.get(&format!("{AGENT}/wait"), &query)?.json()? else {
+            return Err("UsbKVM sent an unexpected answer to a wait".into());
+        };
+        display_off(&mut result);
+        let screen = result.remove("screen").and_then(|s| Some((s.get(0)?.as_i64()?, s.get(1)?.as_i64()?)));
         let changed = result.get("changed").and_then(Value::as_bool).unwrap_or(false);
         if mode == Mode::None || (mode == Mode::Auto && !changed) {
-            return Ok(text(&result));
+            return Ok(text(&Value::Object(result)));
         }
         let mut rects: Vec<[i64; 4]> = result
             .get("changed_rects")
@@ -581,26 +606,8 @@ impl Server {
             let [rx, ry, rw, rh] = [region[0] as i64, region[1] as i64, region[2] as i64, region[3] as i64];
             rects.retain(|r| r[0] < rx + rw && rx < r[0] + r[2] && r[1] < ry + rh && ry < r[1] + r[3]);
         }
-        let crop = if mode == Mode::Auto { self.crop(&rects) } else { None };
-        let max_width = if crop.is_some() { Some(0) } else { None };
-        self.screenshot(max_width, crop.map(|c| c.map(|v| v as f64)).as_ref().map(|c| &c[..]), "jpeg", None, Some(("wait", result)))
-    }
-
-    /// The padded box around the changes when it is under a third of the screen.
-    fn crop(&self, rects: &[[i64; 4]]) -> Option<[i64; 4]> {
-        let shots = self.shots();
-        let (sw, sh) = shots.get(shots.last_full.as_deref()?)?.screen;
-        if rects.is_empty() {
-            return None;
-        }
-        let x0 = (rects.iter().map(|r| r[0]).min()? - CROP_PADDING).max(0);
-        let y0 = (rects.iter().map(|r| r[1]).min()? - CROP_PADDING).max(0);
-        let x1 = (rects.iter().map(|r| r[0] + r[2]).max()? + CROP_PADDING).min(sw);
-        let y1 = (rects.iter().map(|r| r[1] + r[3]).max()? + CROP_PADDING).min(sh);
-        if x1 <= x0 || y1 <= y0 || (x1 - x0) * (y1 - y0) * 3 > sw * sh {
-            return None;
-        }
-        Some([x0, y0, x1 - x0, y1 - y0])
+        let crop = if mode == Mode::Auto { screen.and_then(|screen| crop(&rects, screen)) } else { None };
+        self.screenshot(None, crop.map(|c| c.map(|v| v as f64)).as_ref().map(|c| &c[..]), "jpeg", None, Some(("wait", Value::Object(result))))
     }
 
     fn act_tool(&self, args: &Args) -> ToolResult {
@@ -613,8 +620,6 @@ impl Server {
         batch.screenshot_id = args.str("screenshot_id")?.map(str::to_owned);
         batch.release_held = args.bool("release_held")?;
         batch.expect_unchanged = args.bool("expect_unchanged")?;
-        batch.scale = args.f64("scale")?;
-        batch.origin = args.numbers("origin")?;
         self.act(actions, batch)
     }
 
@@ -687,11 +692,21 @@ struct Tool {
 }
 
 impl Tool {
+    /// Refuses a misnamed argument: ignoring it would do something else than was asked.
+    fn check_names(&self, arguments: &Map<String, Value>) -> Result<(), String> {
+        let known = self.properties.as_object().map(|p| p.keys().map(String::as_str).collect::<Vec<_>>()).unwrap_or_default();
+        match arguments.keys().find(|name| !known.contains(&name.as_str())) {
+            Some(name) if known.is_empty() => Err(format!("{} takes no arguments, not {name:?}", self.name)),
+            Some(name) => Err(format!("{} has no argument {name:?} (it takes {})", self.name, known.join(", "))),
+            None => Ok(()),
+        }
+    }
+
     fn json(&self) -> Value {
         json!({
             "name": self.name,
             "description": self.description,
-            "inputSchema": {"type": "object", "properties": self.properties, "required": self.required},
+            "inputSchema": {"type": "object", "properties": self.properties, "required": self.required, "additionalProperties": false},
             "annotations": if self.read_only {
                 json!({"readOnlyHint": true})
             } else {
@@ -703,10 +718,6 @@ impl Tool {
 
 fn screenshot_mode() -> Value {
     json!({"anyOf": [{"type": "string", "enum": ["auto", "full", "none"]}, {"type": "boolean"}], "default": "auto"})
-}
-
-fn numbers() -> Value {
-    json!({"type": "array", "items": {"type": "number"}})
 }
 
 fn pointer_properties(extra: Value) -> Value {
@@ -727,7 +738,7 @@ fn definitions() -> Vec<Tool> {
     vec![
         Tool {
             name: "screenshot",
-            description: "Capture the remote screen.\n\nReturns the image and JSON with screenshot_id, seq (frame sequence number, increases when the screen changes), image_size, region and screen size. A full-screen capture becomes the default frame for mouse coordinates.",
+            description: "Capture the remote screen.\n\nReturns the image and JSON with screenshot_id, seq (frame sequence number, increases when the screen changes), image_size, region and screen size. Every image this server returns (this one, a zoom, the crop of an input tool) becomes the default frame for mouse coordinates.",
             read_only: true,
             properties: json!({
                 "max_width": {"type": "integer", "description": "Downscale to at most this width. Default: server setting (1280); 0 for full size."},
@@ -739,7 +750,7 @@ fn definitions() -> Vec<Tool> {
         },
         Tool {
             name: "zoom",
-            description: "Show a part of a screenshot at full resolution (PNG), to read small text.\n\nThe result has its own screenshot_id: pass it to click inside the zoomed image.",
+            description: "Show a part of a screenshot at full resolution (PNG), to read small text.\n\nThe result becomes the default frame for mouse coordinates, to click inside the zoomed image; to use coordinates of an earlier image, pass its screenshot_id.",
             read_only: true,
             properties: json!({
                 "x": {"type": "number", "description": "Left edge of the part, in pixels of the screenshot."},
@@ -803,8 +814,6 @@ Coordinates are pixels of the screenshot screenshot_id (default: the most recent
                 "screenshot_id": {"type": "string", "description": "The screenshot the coordinates refer to."},
                 "release_held": {"type": "boolean", "default": false, "description": "Release keys or buttons another client (the web UI) left held, instead of refusing to run. With expect_unchanged, a release stops the batch: take a new screenshot, since the release may have changed the screen."},
                 "expect_unchanged": {"type": "boolean", "default": false, "description": "Refuse to run (nothing sent) if the screen changed since that screenshot, so a click does not land on something that moved."},
-                "scale": {"type": "number", "description": "Legacy: screenshot pixels per screen pixel, instead of screenshot_id."},
-                "origin": numbers(),
             }),
             required: &["actions"],
         },
@@ -848,7 +857,9 @@ Coordinates are pixels of the screenshot screenshot_id (default: the most recent
             name: "move",
             description: "Move the pointer to a point of a screenshot, to hover (tooltips, menus).",
             read_only: false,
-            properties: pointer_properties(json!({})),
+            properties: pointer_properties(json!({
+                "modifiers": {"type": "string", "description": "Keys held during the move, e.g. \"ctrl\" or \"shift\"."},
+            })),
             required: &["x", "y"],
         },
         Tool {
@@ -913,9 +924,10 @@ Coordinates are pixels of the screenshot screenshot_id (default: the most recent
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::fake::{FakeDaemon, Reply, Seen, executed};
 
     fn shot(width: f64, height: f64, region: [i64; 4]) -> Shot {
-        Shot { id: "s1".into(), width, height, region, screen: (1920, 1080), seq: 7, instance: Some("i".into()) }
+        Shot { id: "s1".into(), width, height, region, screen: (1920, 1080), seq: 7, instance: "i".into() }
     }
 
     #[test]
@@ -939,17 +951,123 @@ mod tests {
     }
 
     #[test]
-    fn the_last_image_is_the_reference_and_old_ones_expire() {
-        let mut shots = Shots::default();
-        let first = shots.remember(1280.0, 720.0, [0, 0, 1920, 1080], (1920, 1080), 1, None);
-        let crop = shots.remember(100.0, 100.0, [10, 10, 100, 100], (1920, 1080), 2, None);
-        assert_eq!(shots.reference(None).unwrap(), crop);
-        assert_eq!(shots.reference(Some(&first.id)).unwrap(), first);
-        assert_eq!(shots.last_full.as_deref(), Some(first.id.as_str()));
+    fn the_last_image_seen_is_the_default_frame_and_old_ones_expire() {
+        let daemon = FakeDaemon::start(|_, _| None);
+        let server = daemon.server();
+        let remember = |region| server.shots().remember(100.0, 100.0, region, (1920, 1080), 1, "i".into()).id;
+        let seen = |id: &str| server.seen(&Answer { result: Value::Null, shot: Some(id.to_owned()) });
+        let frame = |arguments: Value| {
+            let mut arguments = arguments;
+            server.name_frame("click", &mut arguments);
+            arguments["screenshot_id"].clone()
+        };
+        let error = server.call("click", &json!({"x": 1, "y": 1})).unwrap().result;
+        assert_eq!(error["content"][0]["text"], "take a screenshot first: mouse coordinates refer to a screenshot");
+
+        let first = remember([0, 0, 1920, 1080]);
+        seen(&first);
+        // The answer with this one never reached the agent (it cancelled the call).
+        let unseen = remember([10, 10, 100, 100]);
+        assert_eq!(frame(json!({"x": 1})), json!(first));
+        assert_eq!(frame(json!({"screenshot_id": null})), json!(first));
+        assert_eq!(frame(json!({"screenshot_id": unseen})), json!(unseen));
+        seen(&unseen);
+        assert_eq!(frame(json!({})), json!(unseen));
+
         for _ in 0..MAX_SHOTS {
-            shots.remember(1.0, 1.0, [0, 0, 1, 1], (1920, 1080), 3, None);
+            remember([0, 0, 1, 1]);
         }
-        assert!(shots.reference(Some(&first.id)).is_err());
+        assert!(server.shots().reference(Some(&first)).is_err());
+    }
+
+    #[test]
+    fn a_misnamed_argument_is_refused_before_anything_is_sent() {
+        let daemon = FakeDaemon::start(|_, _| executed());
+        let server = daemon.server();
+        let error = |tool: &str, arguments: Value| {
+            let result = server.call(tool, &arguments).unwrap().result;
+            assert_eq!(result["isError"], true, "{tool}");
+            result["content"][0]["text"].as_str().unwrap().to_owned()
+        };
+        for tool in definitions() {
+            assert!(error(tool.name, json!({"modifer": "ctrl"})).contains("\"modifer\""), "{}", tool.name);
+            assert_eq!(tool.json()["inputSchema"]["additionalProperties"], false);
+        }
+        assert_eq!(
+            error("click", json!({"x": 1, "y": 1, "double_click": true})),
+            "click has no argument \"double_click\" (it takes button, double, modifiers, release_held, screenshot, screenshot_id, x, y)"
+        );
+        assert_eq!(error("info", json!({"verbose": true})), "info takes no arguments, not \"verbose\"");
+        assert_eq!(error("click", json!([1, 2])), "the arguments must be an object");
+        assert_eq!(daemon.rest(), []);
+    }
+
+    #[test]
+    fn crops_stay_inside_the_screen_as_it_is_now() {
+        let screen = (800, 600);
+        assert_eq!(crop(&[[100, 100, 32, 32]], screen), Some([68, 68, 96, 96]));
+        assert_eq!(crop(&[[0, 0, 32, 32], [768, 568, 32, 32]], screen), None);
+        assert_eq!(crop(&[[768, 568, 32, 32]], screen), Some([736, 536, 64, 64]));
+        // A switch from 1920x1080: the whole new screen changed.
+        assert_eq!(crop(&[[0, 0, 800, 600]], screen), None);
+        assert_eq!(crop(&[], screen), None);
+    }
+
+    fn content(server: &Server, tool: &str, arguments: Value) -> Value {
+        let result = server.call(tool, &arguments).unwrap().result;
+        assert_eq!(result["isError"], false, "{result}");
+        serde_json::from_str(result["content"].as_array().unwrap().last().unwrap()["text"].as_str().unwrap()).unwrap()
+    }
+
+    #[test]
+    fn a_wait_returns_the_change_at_most_max_width_wide() {
+        let daemon = FakeDaemon::start(|line, _| {
+            if line.starts_with("GET /api/agent/v1/wait") {
+                Reply::json(
+                    json!({"seq": 7, "changed": true, "timed_out": false, "changed_rects": [[0, 200, 1920, 100]], "screen": [1920, 1080], "display_enabled": true}),
+                )
+            } else {
+                Reply::screenshot((1920, 1080), [0, 168, 1920, 164], (1280, 109))
+            }
+        });
+        let meta = content(&daemon.server(), "wait_for_change", json!({}));
+        assert_eq!(meta["wait"], json!({"seq": 7, "changed": true, "timed_out": false, "changed_rects": [[0, 200, 1920, 100]]}));
+        assert!(meta["note"].as_str().unwrap().contains("the default frame"), "{meta}");
+        daemon.next();
+        assert_eq!(daemon.next(), Seen::Request("GET /api/agent/v1/screenshot?format=jpeg&max_width=1280&region=0%2C168%2C1920%2C164".into(), Value::Null));
+    }
+
+    #[test]
+    fn a_zoom_is_limited_in_area_and_on_each_side() {
+        let daemon = FakeDaemon::start(|_, _| executed());
+        let server = daemon.server();
+        let id = server.shots().remember(1920.0, 1080.0, [0, 0, 1920, 1080], (1920, 1080), 1, "i".into()).id;
+        for (width, height) in [(1920, 300), (961, 600)] {
+            let result = server.call("zoom", &json!({"x": 0, "y": 0, "width": width, "height": height, "screenshot_id": id})).unwrap().result;
+            assert!(result["content"][0]["text"].as_str().unwrap().starts_with(&format!("the zoom area is {width}x{height} ")), "{result}");
+        }
+        assert_eq!(daemon.rest(), []);
+    }
+
+    #[test]
+    fn an_unchanged_screen_says_when_the_display_is_off() {
+        for enabled in [true, false] {
+            let daemon = FakeDaemon::start(move |line, _| {
+                let mut body = json!({"seq": 7, "changed": false, "timed_out": false, "changed_rects": [], "display_enabled": enabled});
+                if line.starts_with("GET") {
+                    body["screen"] = json!([1920, 1080]);
+                }
+                Reply::json(body)
+            });
+            let server = daemon.server();
+            server.start_input();
+            let act = content(&server, "key", json!({"keys": "a"}));
+            let wait = content(&server, "wait_for_change", json!({}));
+            for (answer, note) in [(act, enabled.then_some("the screen did not change")), (wait, None)] {
+                assert_eq!(answer.get("note").and_then(Value::as_str), note, "{answer}");
+                assert_eq!(answer.get("warning").and_then(Value::as_str), (!enabled).then_some(DISPLAY_OFF), "{answer}");
+            }
+        }
     }
 
     #[test]

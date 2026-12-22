@@ -8,6 +8,10 @@ on:
 permissions:
   contents: read
 
+env:
+  # The version of the wasm-bindgen crate in Cargo.lock.
+  WASM_BINDGEN: 0.2.130
+
 jobs:
   test:
     strategy:
@@ -15,8 +19,9 @@ jobs:
       matrix:
         os: [macos-latest, ubuntu-24.04-arm]
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: wasm32-unknown-unknown
@@ -24,10 +29,46 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - uses: taiki-e/install-action@v2
         with:
-          tool: wasm-bindgen@0.2.130
+          tool: wasm-bindgen@${{ env.WASM_BINDGEN }}
       - if: runner.os == 'Linux'
         run: sudo apt-get update -qq && sudo apt-get install -y -qq libturbojpeg0-dev
       - run: cargo fmt --all --check
       - run: cargo xtask web
       - run: cargo clippy --workspace --all-targets --locked -- -D warnings
       - run: cargo test --workspace --locked
+      # The web UI as WebAssembly, with the contrast check's probe, and that check in the
+      # image's Chrome (the arm64 Linux image has none).
+      - if: runner.os == 'macOS'
+        run: cargo clippy --locked -p webui --features contrast-probe --target wasm32-unknown-unknown -- -D warnings
+      - if: runner.os == 'macOS'
+        run: cargo xtask contrast
+
+  # The oldest Rust that Cargo.toml promises (rust-version).
+  msrv:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@1.89
+        with:
+          targets: wasm32-unknown-unknown
+      - uses: Swatinem/rust-cache@v2
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: wasm-bindgen@${{ env.WASM_BINDGEN }}
+      - run: sudo apt-get update -qq && sudo apt-get install -y -qq libturbojpeg0-dev
+      - run: cargo xtask web
+      - run: cargo check --workspace --all-targets --locked
+
+  # What `cargo xtask deploy` needs Docker for: the scripts it runs on the Pi, against a
+  # container that stands in for it, and the Pi's binary.
+  pi:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo test -p xtask --locked -- --ignored
+      - run: cargo xtask build-pi
+      - run: target/pi/usbkvm --self-test

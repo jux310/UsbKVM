@@ -15,6 +15,31 @@ const ASPECTS: [(usize, usize); 7] = [(4, 3), (5, 4), (16, 10), (3, 2), (16, 9),
 /// centred desktop).
 pub const BAR_SLACK: usize = 2;
 
+/// Whether all of these pixels are pure black.
+pub fn is_black(pixels: &[u16]) -> bool {
+    // Whole chunks, so that they are compared as vectors.
+    pixels.chunks(256).all(|chunk| chunk.iter().fold(0, |bits, &p| bits | p) == 0)
+}
+
+/// The black columns at the left and at the right of a frame, up to half its width each. Row
+/// by row: a walk down a column would load a new cache line for every pixel, with the frame
+/// lock held.
+fn black_columns(pixels: &[u16], width: usize) -> (usize, usize) {
+    let (mut left, mut right) = (width / 2, width / 2);
+    for row in pixels.chunks_exact(width) {
+        if !is_black(&row[..left]) {
+            left = row.iter().take_while(|&&p| p == 0).count();
+        }
+        if !is_black(&row[width - right..]) {
+            right = row.iter().rev().take_while(|&&p| p == 0).count();
+        }
+        if left + right == 0 {
+            break;
+        }
+    }
+    (left, right)
+}
+
 /// The area of an RGB565 frame (stride = `width`) inside its pure black bars: two bars of
 /// about the same size on opposite sides, around content of a desktop's shape. The whole frame
 /// when there are none, or when nearly all of it is black (nothing to go by).
@@ -24,16 +49,13 @@ pub fn content_rect(pixels: &[u16], width: u32, height: u32) -> Rect {
     if w < 2 || h < 2 || pixels.len() < w * h {
         return full;
     }
-    let column_black = |x: usize| (0..h).all(|y| pixels[y * w + x] == 0);
-    let row_black = |y: usize| pixels[y * w..(y + 1) * w].iter().all(|&p| p == 0);
-    let count = |limit: usize, black: &dyn Fn(usize) -> bool| (0..limit).take_while(|&i| black(i)).count();
-    let left = count(w / 2, &column_black);
+    let (left, right) = black_columns(&pixels[..w * h], w);
     if left == w / 2 {
         return full;
     }
-    let right = count(w / 2, &|i| column_black(w - 1 - i));
-    let top = count(h / 2, &row_black);
-    let bottom = count(h / 2, &|i| row_black(h - 1 - i));
+    let row_black = |y: usize| is_black(&pixels[y * w..(y + 1) * w]);
+    let top = (0..h / 2).take_while(|&y| row_black(y)).count();
+    let bottom = (0..h / 2).take_while(|&i| row_black(h - 1 - i)).count();
 
     let pair = |a: usize, b: usize| if a.abs_diff(b) <= BAR_SLACK { (a, b) } else { (0, 0) };
     let (left, right) = pair(left, right);
@@ -124,6 +146,26 @@ mod tests {
         // A dark window edge, not bars: 1000x900 is no desktop's shape.
         let pixels = frame(1600, 900, rect(300, 0, 1000, 900));
         assert_eq!(content_rect(&pixels, 1600, 900), rect(0, 0, 1600, 900));
+    }
+
+    #[test]
+    fn black_columns_end_at_the_first_pixel_of_any_row() {
+        let (w, h) = (161usize, 90usize);
+        let mut random = 1u32;
+        let mut next = |limit: usize| {
+            random = random.wrapping_mul(1664525).wrapping_add(1013904223);
+            (random >> 8) as usize % limit
+        };
+        for pixels_drawn in (0..500).map(|i| i % 8) {
+            let mut pixels = vec![0u16; w * h];
+            for _ in 0..pixels_drawn {
+                pixels[next(h) * w + next(w)] = 1 << next(16);
+            }
+            let column_black = |x: usize| (0..h).all(|y| pixels[y * w + x] == 0);
+            let left = (0..w / 2).take_while(|&x| column_black(x)).count();
+            let right = (0..w / 2).take_while(|&i| column_black(w - 1 - i)).count();
+            assert_eq!(black_columns(&pixels, w), (left, right));
+        }
     }
 
     #[test]

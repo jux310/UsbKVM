@@ -1,11 +1,13 @@
 //! TLS certificate loading and creation (full chain from PEM, or a self-signed one) and the
-//! rustls server configuration (TLS 1.2 and 1.3, AEAD suites only, h2 and http/1.1 by ALPN).
+//! rustls server configuration (TLS 1.2 and 1.3, AEAD suites only with ChaCha20 first, h2 and
+//! http/1.1 by ALPN).
 
 use std::io::Write as _;
 use std::path::Path;
 use std::sync::Arc;
 
 use anyhow::{Context, Result, anyhow, bail};
+use rustls::CipherSuite;
 use rustls::pki_types::pem::PemObject;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs1KeyDer, PrivatePkcs8KeyDer, PrivateSec1KeyDer};
 
@@ -81,7 +83,7 @@ pub fn load_certificate(cert_path: Option<&Path>, key_path: Option<&Path>, creat
 
 /// A DER key in PKCS#8, SEC1 (EC) or PKCS#1 (RSA).
 fn der_key(bytes: Vec<u8>) -> Result<PrivateKeyDer<'static>> {
-    let provider = rustls::crypto::ring::default_provider();
+    let provider = crypto_provider();
     for key in [
         PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(bytes.clone())),
         PrivateKeyDer::Sec1(PrivateSec1KeyDer::from(bytes.clone())),
@@ -158,6 +160,13 @@ fn write_pem(cert_path: &Path, key_path: Option<&Path>, cert_pem: &str, key_pem:
     }
 }
 
+/// The cryptography of every TLS connection: ring. rustls deprecates it only for lacking
+/// post-quantum key exchange; its replacement, aws-lc, is a C library built with cmake.
+#[allow(deprecated)]
+pub fn crypto_provider() -> rustls::crypto::CryptoProvider {
+    rustls::crypto::ring::default_provider()
+}
+
 /// Server config for one listener's TLS versions.
 pub fn server_config(cert: &CertifiedKey, versions: TlsVersions) -> Result<Arc<rustls::ServerConfig>> {
     let mut protocol_versions: Vec<&'static rustls::SupportedProtocolVersion> = Vec::new();
@@ -167,11 +176,23 @@ pub fn server_config(cert: &CertifiedKey, versions: TlsVersions) -> Result<Arc<r
     if versions.tls12 {
         protocol_versions.push(&rustls::version::TLS12);
     }
-    let mut config = rustls::ServerConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
+    // The Pi Zero 2 W's CPU has no AES instructions, so ChaCha20 costs it less than AES-GCM,
+    // which browsers on computers that do have them ask for first.
+    let mut provider = crypto_provider();
+    provider.cipher_suites.sort_by_key(|s| {
+        !matches!(
+            s.suite(),
+            CipherSuite::TLS13_CHACHA20_POLY1305_SHA256
+                | CipherSuite::TLS_ECDHE_ECDSA_WITH_CHACHA20_POLY1305_SHA256
+                | CipherSuite::TLS_ECDHE_RSA_WITH_CHACHA20_POLY1305_SHA256
+        )
+    });
+    let mut config = rustls::ServerConfig::builder_with_provider(Arc::new(provider))
         .with_protocol_versions(&protocol_versions)?
         .with_no_client_auth()
         .with_single_cert(cert.chain.clone(), cert.key.clone_key())
         .context("The TLS certificate does not match its key")?;
+    config.ignore_client_order = true;
     config.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
     Ok(Arc::new(config))
 }

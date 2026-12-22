@@ -19,7 +19,7 @@ use crate::settings::EncoderSettings;
 pub type BoxFuture<T> = Pin<Box<dyn Future<Output = T> + Send + 'static>>;
 
 /// A stream of encoded packets, already in their wire format (rect packets with their
-/// 12-byte header, or H.264 frames with theirs). The stream ends when the source stops.
+/// 12-byte header, or one H.264 access unit). The stream ends when the source stops.
 pub type PacketStream = Pin<Box<dyn Stream<Item = Bytes> + Send + 'static>>;
 
 /// Receives `(pixels, width, height, seq)` of the published frame, see [`Screen::with_frame`].
@@ -87,12 +87,11 @@ pub trait Video: Send + Sync + 'static {
     /// Whether the hardware H.264 encoder exists.
     fn h264_available(&self) -> bool;
 
-    /// Subscribes to the `video/h264+frames` stream: 12-byte little-endian header (width and
-    /// height as u16, flags as u32 with bit 0 = keyframe, access unit length as u32) and one
-    /// Annex B access unit. The first frame a subscriber gets is an IDR.
+    /// Subscribes to the H.264 stream: each packet is one Annex B access unit. The first one a
+    /// subscriber gets is an IDR.
     fn subscribe_h264(&self) -> PacketStream;
 
-    /// The next H.264 frame is an IDR for every viewer.
+    /// Asks for an IDR soon (at most one per second), for every viewer.
     fn request_h264_keyframe(&self);
 }
 
@@ -145,9 +144,9 @@ pub enum UdcState {
 }
 
 impl UdcState {
-    /// Parses the content of the sysfs `state` file (trailing newline allowed).
+    /// Parses what the sysfs `state` file says.
     pub fn parse(value: &str) -> Self {
-        match value.trim_end_matches('\n') {
+        match value {
             "not attached" => Self::NotAttached,
             "attached" => Self::Attached,
             "powered" => Self::Powered,
@@ -195,7 +194,9 @@ pub trait Usb: Send + Sync + 'static {
     /// Binds the gadget to the UDC (writes its name to the gadget's `UDC` file).
     fn bind(&self) -> io::Result<()>;
 
-    /// Writes `connect` or `disconnect` to the UDC's `soft_connect`.
+    /// Writes `connect` or `disconnect` to the UDC's `soft_connect`. A disconnect is noted
+    /// until the next connect or bind, so `usbkvm-recover` does not take it for a wedged
+    /// controller.
     fn soft_connect(&self, connect: bool) -> io::Result<()>;
 
     /// True while the host has the DisplayLink function enabled.
@@ -260,13 +261,10 @@ pub struct Statistics {
     pub total_h264_frames: u64,
     pub total_h264_key_frames: u64,
     pub total_h264_encode_time: u64,
-    pub total_h264_prepare_time: u64,
     pub total_h264_bytes: u64,
     pub total_h264_latency: u64,
     pub total_h264_latency_samples: u64,
 }
-
-impl Statistics {}
 
 /// Source of the statistics counters (decoder, publisher, hubs).
 pub trait StatisticsSource: Send + Sync + 'static {
@@ -337,4 +335,19 @@ pub struct Platform {
     pub usb: Arc<dyn Usb>,
     pub stats: Arc<dyn StatisticsSource>,
     pub gadget: Box<dyn Gadget>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn udc_states() {
+        assert_eq!(UdcState::parse("configured"), UdcState::Configured);
+        assert_eq!(UdcState::parse("not attached"), UdcState::NotAttached);
+        assert_eq!(UdcState::parse("suspended"), UdcState::Suspended);
+        assert_eq!(UdcState::parse("weird"), UdcState::Unknown);
+        assert!(UdcState::Configured.is_attached() && UdcState::Attached.is_attached());
+        assert!(!UdcState::Suspended.is_attached() && !UdcState::Powered.is_attached());
+    }
 }

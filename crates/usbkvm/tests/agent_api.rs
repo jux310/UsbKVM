@@ -6,7 +6,9 @@ use base64::Engine as _;
 use common::*;
 use http::{Method, StatusCode};
 use serde_json::Value;
+use tokio::sync::oneshot;
 use usbkvm::backend::HidFunction;
+use usbkvm::hid::KeyScan;
 
 fn json(b: &bytes::Bytes) -> Value {
     serde_json::from_slice(b).unwrap_or_else(|e| panic!("{e}: {}", text(b)))
@@ -101,7 +103,7 @@ async fn wait() {
     let seq = s.screen_seq();
     let (status, _, body) = s.get("/api/agent/v1/wait?timeout_ms=100&settle_ms=0").await;
     assert_eq!(status, StatusCode::OK);
-    assert_eq!(text(&body), format!(r#"{{"seq":{seq},"changed":false,"timed_out":true,"changed_rects":[]}}"#));
+    assert_eq!(text(&body), format!(r#"{{"seq":{seq},"changed":false,"timed_out":true,"changed_rects":[],"screen":[64,48],"display_enabled":true}}"#));
 
     // A change after `since`, then quiet for settle_ms.
     let (_, _, body) = s.get(&format!("/api/agent/v1/wait?since={}&settle_ms=50&timeout_ms=2000", seq - 1)).await;
@@ -131,6 +133,20 @@ async fn wait() {
         let (status, _, body) = s.get(&format!("/api/agent/v1/wait?{query}")).await;
         assert_eq!((status, json(&body)), (StatusCode::BAD_REQUEST, serde_json::json!({ "error": error })), "{query}");
     }
+
+    // A frame ahead of the current count is from before a daemon restart: said at once,
+    // instead of "unchanged" after the whole timeout.
+    let since = s.screen_seq() + 500;
+    let (status, _, body) = s.get(&format!("/api/agent/v1/wait?since={since}&timeout_ms=30000")).await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert_eq!(json(&body), serde_json::json!({"error": format!("frame {since} is from before the UsbKVM daemon restarted; take a new screenshot")}));
+
+    // The screen as it is after the wait, and whether the host uses it.
+    s.usb.set_display_enabled(false);
+    s.screen.resize(32, 24);
+    let (_, _, body) = s.get("/api/agent/v1/wait?timeout_ms=0").await;
+    let v = json(&body);
+    assert_eq!((&v["screen"], &v["display_enabled"]), (&serde_json::json!([32, 24]), &Value::Bool(false)));
 }
 
 async fn actions(s: &TestServer, body: &str) -> (StatusCode, Value) {
@@ -252,7 +268,7 @@ async fn actions_run_with_screenshot_after() {
     assert_eq!(keys.last().unwrap(), &vec![0; 8]);
     // Click at screenshot (64, 48) / scale 2 = screen (32, 24).
     let mouse = s.hid.take(HidFunction::AbsoluteMouse);
-    assert_eq!(mouse[0], vec![1, 0, 0xFF, 0x3F, 0xFF, 0x3F]);
+    assert_eq!(mouse[0], vec![1, 0, 0xFF, 0x40, 0x54, 0x41]);
     assert_eq!(mouse[1][1], 1);
     assert_eq!(mouse[2][1], 0);
 
@@ -261,6 +277,45 @@ async fn actions_run_with_screenshot_after() {
     let _ = body_headers;
     assert!(text(&body).contains(r#""format":"jpeg","width":64,"height":48,"scale":1.0,"region":[0,0,64,48],"screen":[64,48],"#), "{}", text(&body));
     assert!(text(&body).starts_with(r#"{"executed":0,"seq_before":"#), "{}", text(&body));
+}
+
+#[tokio::test]
+async fn actions_tell_when_the_host_does_not_use_the_display() {
+    let s = TestServer::start(&["-l", "127.0.0.1:0"]).await;
+    for enabled in [true, false] {
+        s.usb.set_display_enabled(enabled);
+        let (status, v) = actions(&s, r#"{"actions":[{"type":"key","keys":"a","hold_ms":0}]}"#).await;
+        assert_eq!((status, &v["display_enabled"]), (StatusCode::OK, &Value::Bool(enabled)), "{v}");
+    }
+}
+
+#[tokio::test]
+async fn a_queued_batch_is_planned_when_its_turn_comes() {
+    let s = TestServer::start(&["-l", "127.0.0.1:0"]).await;
+    let addr = s.addr();
+    // What another batch does while it runs.
+    let running = s.app.agent_lock.clone().lock_owned().await;
+    let holders = std::sync::Arc::strong_count(&s.app.agent_lock);
+    let queue = |body: &'static str| {
+        tokio::spawn(async move { send(addr, Method::POST, "/api/agent/v1/actions", &[("content-type", "application/json")], Some(body.as_bytes())).await })
+    };
+    let text = queue(r#"{"actions":[{"type":"text","text":"a"}]}"#);
+    let click = queue(r#"{"actions":[{"type":"click","x":60,"y":40}]}"#);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while std::sync::Arc::strong_count(&s.app.agent_lock) < holders + 2 {
+        assert!(std::time::Instant::now() < deadline, "the batches never queued");
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    }
+    // Meanwhile Caps Lock goes on and the host changes to a smaller mode.
+    s.hooks.keyboard_leds(0b010);
+    s.screen.resize(32, 24);
+    drop(running);
+
+    assert_eq!(text.await.unwrap().0, StatusCode::OK);
+    assert_eq!(s.hid.take(HidFunction::Keyboard)[1], vec![0x02, 0, 0x04, 0, 0, 0, 0, 0], "a, with Caps Lock undone");
+    let (status, _, body) = click.await.unwrap();
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(json(&body), serde_json::json!({"error": "point (60, 40) is outside the 32x24 screen at scale 1", "action_index": 0}));
 }
 
 #[tokio::test]
@@ -312,6 +367,23 @@ async fn actions_crop_to_changes_and_watch_region() {
     // The crop covers the watched change, padded by 32 pixels; the other one does not widen it.
     assert_eq!(v["screenshot"]["region"], serde_json::json!([68, 68, 84, 74]), "{v}");
     assert_eq!(v["changed_rects"], serde_json::json!([[100, 100, 20, 10], [600, 0, 8, 8]]));
+}
+
+#[tokio::test]
+async fn actions_that_switch_to_a_smaller_mode_return_the_new_screen() {
+    let s = TestServer::start_with_screen(&["-l", "127.0.0.1:0"], 640, 480).await;
+    let (app, screen) = (s.app.clone(), s.screen.clone());
+    let host = tokio::spawn(async move {
+        while !app.agents_state().active {
+            tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+        }
+        screen.resize(320, 240);
+    });
+    // The change is the whole new screen: its padding must not reach past it.
+    let (status, v) = actions(&s, r#"{"actions":[],"screenshot_after":{"settle_ms":0,"timeout_ms":10000,"require_change":true,"crop_to_changes":true}}"#).await;
+    host.await.unwrap();
+    assert_eq!(status, StatusCode::OK, "{v}");
+    assert_eq!((&v["screenshot"]["region"], &v["screenshot"]["screen"]), (&serde_json::json!([0, 0, 320, 240]), &serde_json::json!([320, 240])));
 }
 
 #[tokio::test]
@@ -518,4 +590,68 @@ async fn a_client_that_leaves_mid_batch_leaves_nothing_held() {
     assert!(started.elapsed() < std::time::Duration::from_secs(2));
     let (status, _) = actions(&s, r#"{"actions":[{"type":"key","keys":"a"}]}"#).await;
     assert_eq!(status, StatusCode::OK);
+}
+
+#[tokio::test]
+async fn a_client_that_leaves_during_a_report_leaves_nothing_held() {
+    let s = TestServer::start(&["-l", "127.0.0.1:0"]).await;
+    let addr = s.addr();
+    let (waits, go) = s.hid.hold_next_write();
+    let batch = tokio::spawn(async move {
+        let body = br#"{"actions":[{"type":"text","text":"a"}]}"#;
+        send(addr, Method::POST, "/api/agent/v1/actions", &[("content-type", "application/json")], Some(body)).await
+    });
+    waits.await.unwrap();
+    batch.abort();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+    while s.app.agents_state().active {
+        assert!(std::time::Instant::now() < deadline, "the batch goes on without its client");
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    }
+    // Only now does the host take the key press: the release must come after it.
+    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    drop(go);
+    let _ended = tokio::time::timeout(std::time::Duration::from_secs(20), s.app.agent_lock.lock()).await.expect("the release never ends");
+    assert_eq!(s.hid.take(HidFunction::Keyboard), vec![vec![0, 0, 4, 0, 0, 0, 0, 0], vec![0; 8]]);
+}
+
+/// Starts a batch whose client leaves while the report held back by `hold_next_write` waits for
+/// the host, and returns once the server is done with it.
+async fn leave_during_the_report(s: &TestServer, batch: tokio::task::JoinHandle<()>, (waits, go): (oneshot::Receiver<()>, oneshot::Sender<()>)) {
+    waits.await.unwrap();
+    batch.abort();
+    // Time for the server to notice.
+    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    drop(go);
+    let _ended = tokio::time::timeout(std::time::Duration::from_secs(20), s.app.agent_lock.lock()).await.expect("the release never ends");
+}
+
+fn start_batch(s: &TestServer, body: &'static str) -> tokio::task::JoinHandle<()> {
+    let addr = s.addr();
+    tokio::spawn(async move {
+        send(addr, Method::POST, "/api/agent/v1/actions", &[("content-type", "application/json")], Some(body.as_bytes())).await;
+    })
+}
+
+#[tokio::test]
+async fn a_client_that_leaves_during_the_release_after_a_pause_leaves_nothing_held() {
+    let s = TestServer::start(&["-l", "127.0.0.1:0"]).await;
+    let batch = start_batch(&s, r#"{"actions":[{"type":"key","keys":"alt","hold_ms":5000}]}"#);
+    wait_for_reports(&s, |r| !r.is_empty()).await;
+    // The release starts with a Ctrl tap, so that Alt alone does not open the menu bar.
+    let held_back = s.hid.hold_next_write();
+    s.app.update_agents_state(|a| a.paused = true);
+    leave_during_the_report(&s, batch, held_back).await;
+    assert!(s.app.hid.held().await.is_empty());
+}
+
+#[tokio::test]
+async fn a_client_that_leaves_while_it_releases_what_another_holds_leaves_nothing_held() {
+    let s = TestServer::start(&["-l", "127.0.0.1:0"]).await;
+    // Alt, held in the web UI.
+    assert!(s.app.hid.send_keyboard(&[KeyScan::new(0xE2, true)], false).await);
+    let held_back = s.hid.hold_next_write();
+    let batch = start_batch(&s, r#"{"actions":[{"type":"key","keys":"a"}],"release_held":true}"#);
+    leave_during_the_report(&s, batch, held_back).await;
+    assert!(s.app.hid.held().await.is_empty());
 }

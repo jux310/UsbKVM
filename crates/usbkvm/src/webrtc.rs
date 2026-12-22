@@ -302,10 +302,9 @@ impl Peer {
         Ok(())
     }
 
-    /// Sends one `video/h264+frames` record (12-byte header, one Annex B access unit).
-    fn write(&mut self, frame: &Bytes) {
+    /// Sends one Annex B access unit.
+    fn write(&mut self, access_unit: &[u8]) {
         let Some((mid, pt)) = self.video else { return };
-        let Some(access_unit) = frame.get(video::wire::H264_HEADER_SIZE..).filter(|a| !a.is_empty()) else { return };
         let now = Instant::now();
         let rtp_time = MediaTime::from_micros((now - self.start).as_micros() as u64).rebase(str0m::media::Frequency::NINETY_KHZ);
         let Some(writer) = self.rtc.writer(mid) else { return };

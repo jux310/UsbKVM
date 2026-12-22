@@ -10,7 +10,7 @@ use http_body_util::{BodyExt, Full};
 use hyper_util::rt::{TokioExecutor, TokioIo};
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
 use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
-use rustls::{DigitallySignedStruct, SignatureScheme};
+use rustls::{CipherSuite, DigitallySignedStruct, SignatureScheme};
 
 /// Accepts the self-signed certificate after checking it is the one on disk.
 #[derive(Debug)]
@@ -30,15 +30,15 @@ impl ServerCertVerifier for ExpectCert {
     }
 
     fn verify_tls12_signature(&self, message: &[u8], cert: &CertificateDer<'_>, dss: &DigitallySignedStruct) -> Result<HandshakeSignatureValid, rustls::Error> {
-        rustls::crypto::verify_tls12_signature(message, cert, dss, &rustls::crypto::ring::default_provider().signature_verification_algorithms)
+        rustls::crypto::verify_tls12_signature(message, cert, dss, &usbkvm::tls::crypto_provider().signature_verification_algorithms)
     }
 
     fn verify_tls13_signature(&self, message: &[u8], cert: &CertificateDer<'_>, dss: &DigitallySignedStruct) -> Result<HandshakeSignatureValid, rustls::Error> {
-        rustls::crypto::verify_tls13_signature(message, cert, dss, &rustls::crypto::ring::default_provider().signature_verification_algorithms)
+        rustls::crypto::verify_tls13_signature(message, cert, dss, &usbkvm::tls::crypto_provider().signature_verification_algorithms)
     }
 
     fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
-        rustls::crypto::ring::default_provider().signature_verification_algorithms.supported_schemes()
+        usbkvm::tls::crypto_provider().signature_verification_algorithms.supported_schemes()
     }
 }
 
@@ -47,8 +47,8 @@ async fn https_get(
     cert: &CertificateDer<'static>,
     version: &'static rustls::SupportedProtocolVersion,
     h2: bool,
-) -> (http::StatusCode, http::Version, String, Option<rustls::ProtocolVersion>) {
-    let mut config = rustls::ClientConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
+) -> (http::StatusCode, http::Version, String, Option<CipherSuite>) {
+    let mut config = rustls::ClientConfig::builder_with_provider(Arc::new(usbkvm::tls::crypto_provider()))
         .with_protocol_versions(&[version])
         .unwrap()
         .dangerous()
@@ -58,7 +58,7 @@ async fn https_get(
     let connector = tokio_rustls::TlsConnector::from(Arc::new(config));
     let tcp = tokio::net::TcpStream::connect(addr).await.unwrap();
     let tls = connector.connect(ServerName::try_from("usbkvm.local").unwrap(), tcp).await.expect("TLS handshake");
-    let negotiated = tls.get_ref().1.protocol_version();
+    let negotiated = tls.get_ref().1.negotiated_cipher_suite().map(|s| s.suite());
     let req = http::Request::builder().uri(format!("https://{addr}/kvm/usb/state")).header("host", "usbkvm.local").body(Full::new(Bytes::new())).unwrap();
     let response = if h2 {
         let (mut sender, conn) = hyper::client::conn::http2::handshake(TokioExecutor::new(), TokioIo::new(tls)).await.unwrap();
@@ -107,14 +107,15 @@ async fn https_with_auto_created_certificate() {
 
     let (status, version, body, negotiated) = https_get(s.addrs[1], &cert, &rustls::version::TLS13, false).await;
     assert_eq!((status, version, body.as_str()), (http::StatusCode::OK, http::Version::HTTP_11, r#"{"attached":true,"absoluteMouse":true}"#));
-    assert_eq!(negotiated, Some(rustls::ProtocolVersion::TLSv1_3));
+    // ChaCha20, although this client lists AES first.
+    assert_eq!(negotiated, Some(CipherSuite::TLS13_CHACHA20_POLY1305_SHA256));
 
     let (status, version, _, negotiated) = https_get(s.addrs[1], &cert, &rustls::version::TLS12, true).await;
     assert_eq!((status, version), (http::StatusCode::OK, http::Version::HTTP_2));
-    assert_eq!(negotiated, Some(rustls::ProtocolVersion::TLSv1_2));
+    assert_eq!(negotiated, Some(CipherSuite::TLS_ECDHE_ECDSA_WITH_CHACHA20_POLY1305_SHA256));
 
     // The tls1.2 listener refuses TLS 1.3.
-    let mut config = rustls::ClientConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
+    let mut config = rustls::ClientConfig::builder_with_provider(Arc::new(usbkvm::tls::crypto_provider()))
         .with_protocol_versions(&[&rustls::version::TLS13])
         .unwrap()
         .dangerous()

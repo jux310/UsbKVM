@@ -2,7 +2,7 @@
 //! agent state, and the video loop that keeps a stream running.
 
 use std::cell::{Cell, RefCell};
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::rc::Rc;
 
 use js_sys::{Function, Object, Promise, Reflect};
@@ -12,26 +12,31 @@ use wasm_bindgen::prelude::*;
 use wasm_bindgen_futures::JsFuture;
 use web_sys::{
     AbortController, ClipboardEvent, Element, Event, HtmlButtonElement, HtmlCanvasElement, HtmlDialogElement, HtmlDivElement, HtmlElement, HtmlInputElement,
-    HtmlOptionElement, HtmlSelectElement, HtmlSpanElement, HtmlTextAreaElement, InputEvent, KeyboardEvent, MouseEvent, Node, Touch, TouchEvent, WheelEvent,
+    HtmlOptionElement, HtmlSelectElement, HtmlSpanElement, HtmlTextAreaElement, KeyboardEvent, MouseEvent, Node, Touch, TouchEvent, WheelEvent,
 };
 
 use crate::api;
 use crate::dom::{
     CAPTURE, CAPTURE_ACTIVE, Opts, await_if_promise, body, by_id, call_method, clear_timeout, close_drop, confirm, console_error, console_warn, debug,
-    document, error_message, error_name, has_touchscreen, ignore, init_drop, js_num, lock_scroll_temporarily, media_matches, now, on, on_async_click,
-    on_touch_click, query_all, set_timeout, sleep, spawn, targets, toggle_class, window,
+    document, error_message, error_name, has_class, has_touchscreen, ignore, init_drop, listener, media_matches, now, on, on_async_click, on_touch_click,
+    query_all, set_timeout, sleep, spawn, targets, toggle_class, window,
 };
 use crate::http::{Req, Res, fetch};
-use crate::keys::{self, CONTROL_LEFT, KeyboardLayout, MODIFIER_USAGES};
+use crate::input_queue::{Hooks as InputHooks, Input, InputQueue};
+use crate::keys::{self, KeyboardLayout, MODIFIER_USAGES};
 use crate::notice;
 use crate::overlay::{self, on_screen_size_changed};
+use crate::phone_keyboard;
 use crate::pi_settings;
+use crate::pointer::{self, clamp_to_screen, pixel_at, relative_moves};
 use crate::settings;
-use crate::video::{Hooks, VideoError, mjpeg, webrtc};
+use crate::video::{H264, Hooks, VideoError, mjpeg, webrtc};
 
 const REPLUG_WARNING: &str = "Rapid USB re-plugs can hang Windows: wait a few minutes between them.";
 /// A stream that has not painted its first frame by then counts as failed.
 const FIRST_FRAME_TIMEOUT_MS: i32 = 10000;
+/// A page hidden for this long stops its stream: switching tabs back sooner needs no new one.
+const HIDDEN_STREAM_MS: i32 = 30000;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Codec {
@@ -49,22 +54,15 @@ enum Active {
 struct Video {
     abort: AbortController,
     /// None: the server's default
-    quality: Option<f64>,
+    quality: Option<u8>,
     /// None: the server's default
     subsampling: Option<String>,
     codec: Codec,
-    /// The stream running now
+    /// The stream running now, or the last one while the next waits
     active: Option<Active>,
-    /// Why H.264 cannot be used on this page, once found out
-    h264_unavailable: String,
-    /// H.264 streams in a row that failed or ended before showing a frame
-    h264_failures: u32,
+    h264: H264,
     /// Ends the wait before the next attempt after a failure
     retry_now: Option<Function>,
-}
-
-fn h264_unsupported_reason() -> String {
-    webrtc::unsupported_reason().unwrap_or_default()
 }
 
 /// Touch gestures on the screen: taps click, a long press right-clicks, tap and drag drags.
@@ -113,6 +111,8 @@ struct App {
     overlay_area: HtmlDivElement,
     pause_agents_checkbox: HtmlInputElement,
     soft_keyboard_button: HtmlButtonElement,
+    /// Has the focus, instead of the canvas, while the phone keyboard is open.
+    phone_keyboard: HtmlTextAreaElement,
     virtual_keys: Vec<(HtmlButtonElement, String)>,
     is_mac: bool,
 
@@ -124,7 +124,20 @@ struct App {
     video_live: Cell<bool>,
     usb_attached: Cell<bool>,
     video: RefCell<Video>,
-    keyboard_down: RefCell<HashSet<u8>>,
+    /// Keeps this computer's screen on while the video runs.
+    wake_lock: RefCell<Option<JsValue>>,
+    keyboard: Rc<InputQueue<KeyEvent>>,
+    mouse: Rc<InputQueue<PointerEventItem>>,
+    phone_field: RefCell<phone_keyboard::Field>,
+    phone_composing: Cell<bool>,
+    /// Events that press or release a modifier (Ctrl, Shift, Alt, Win), and clicks and wheel
+    /// notches, that did not reach the host yet: neither overtakes the other.
+    modifiers_on_the_way: Cell<u32>,
+    clicks_on_the_way: Cell<u32>,
+    /// Texts being typed: while one goes on, the page is in use.
+    texts_on_the_way: Cell<u32>,
+    /// Caps Lock is on at the remote computer.
+    caps_lock: Cell<bool>,
     /// Modifiers released on the remote computer for a paste: their key-up is not sent again.
     released_for_paste: RefCell<HashSet<u8>>,
     /// When the paste shortcut was pressed, until the browser's paste event (or the clipboard read) takes it.
@@ -134,6 +147,7 @@ struct App {
     last_move_position: Cell<(f64, f64)>,
     screen_got_focus_by_pointer: Cell<bool>,
     touches: Touches,
+    wheel: Cell<pointer::Wheel>,
     agent_idle_timer: Cell<i32>,
     layouts: RefCell<HashMap<String, Rc<KeyboardLayout>>>,
 }
@@ -184,6 +198,7 @@ impl App {
             overlay_area: by_id("key-panel-area"),
             pause_agents_checkbox: by_id("pauseAgentsCheckbox"),
             soft_keyboard_button: by_id("softKeyboardButton"),
+            phone_keyboard: by_id("phoneKeyboard"),
             virtual_keys: query_all::<HtmlButtonElement>("button[data-vkey]")
                 .into_iter()
                 .map(|b| {
@@ -202,11 +217,39 @@ impl App {
                 subsampling: None,
                 codec: Codec::Auto,
                 active: None,
-                h264_unavailable: h264_unsupported_reason(),
-                h264_failures: 0,
+                h264: H264::new(webrtc::unsupported_reason()),
                 retry_now: None,
             }),
-            keyboard_down: RefCell::new(HashSet::new()),
+            wake_lock: RefCell::new(None),
+            keyboard: InputQueue::new(InputHooks {
+                post: Box::new(|events, outlives_page| {
+                    Box::pin(async move {
+                        api::send_keyboard(events, outlives_page).await?;
+                        // Only what arrived counts: a request that hangs does not keep the page open.
+                        if app().texts_on_the_way.get() > 0 && !crate::lock::is_locked() {
+                            crate::idle::record_input();
+                        }
+                        Ok(())
+                    })
+                }),
+                spawn: Box::new(spawn),
+                sleep: Box::new(|ms| Box::pin(sleep(ms))),
+                merge: Box::new(|_, _, _| false),
+                changed: Box::new(update_key_buttons),
+            }),
+            mouse: InputQueue::new(InputHooks {
+                post: Box::new(|events, outlives_page| Box::pin(api::send_pointer(selected_pointer_type(), events, outlives_page))),
+                spawn: Box::new(spawn),
+                sleep: Box::new(|ms| Box::pin(sleep(ms))),
+                merge: Box::new(|last, next, pressed| pointer::merge_moves(selected_pointer_type(), last, next, pressed)),
+                changed: Box::new(|| {}),
+            }),
+            phone_field: RefCell::default(),
+            phone_composing: Cell::new(false),
+            modifiers_on_the_way: Cell::new(0),
+            clicks_on_the_way: Cell::new(0),
+            texts_on_the_way: Cell::new(0),
+            caps_lock: Cell::new(false),
             released_for_paste: RefCell::new(HashSet::new()),
             paste_requested_at: Cell::new(0.0),
             pointer_down: RefCell::new(Vec::new()),
@@ -214,6 +257,7 @@ impl App {
             last_move_position: Cell::new((f64::NAN, f64::NAN)),
             screen_got_focus_by_pointer: Cell::new(false),
             touches: Touches { last_start_time: Cell::new(f64::NAN), last_end_time: Cell::new(f64::NAN), ..Default::default() },
+            wheel: Cell::default(),
             agent_idle_timer: Cell::new(0),
             layouts: RefCell::new(HashMap::new()),
         }
@@ -229,6 +273,15 @@ impl App {
 
     fn abort_video(&self) {
         self.video.borrow().abort.abort();
+    }
+
+    /// Connects again at once, with the current settings.
+    fn restart_video(&self) {
+        self.abort_video();
+        let retry = self.video.borrow_mut().retry_now.take();
+        if let Some(retry) = retry {
+            let _ = retry.call0(&JsValue::NULL);
+        }
     }
 
     fn video_aborted(&self) -> bool {
@@ -266,11 +319,10 @@ fn set_video_codec_status(codec: &str, detail: Option<&str>) {
     by_id::<HtmlDivElement>("videoStatsDetail").set_text_content(detail);
     let reason = {
         let video = a.video.borrow();
-        if codec.starts_with("JPEG") && video.codec != Codec::Jpeg { video.h264_unavailable.clone() } else { String::new() }
+        video.h264.unavailable().filter(|_| codec.starts_with("JPEG") && video.codec != Codec::Jpeg).map(describe_h264_problem)
     };
-    let problem = if reason.is_empty() { String::new() } else { describe_h264_problem(&reason) };
-    a.video_codec_warning_text.set_text_content(Some(&capitalize(&problem)));
-    toggle_class(&a.video_codec_warning, "hidden", reason.is_empty());
+    a.video_codec_warning_text.set_text_content(reason.as_deref().map(capitalize).as_deref());
+    toggle_class(&a.video_codec_warning, "hidden", reason.is_none());
 }
 
 fn describe_h264_problem(reason: &str) -> String {
@@ -321,7 +373,15 @@ fn set_quality_range(value: &str) {
 
 fn screen_has_focus() -> bool {
     let a = app();
-    document().active_element().is_some_and(|e| JsValue::from(e) == a.canvas_value()) && document().has_focus().unwrap_or(false)
+    let focused = document().active_element().is_some_and(|e| e == **a.screen_canvas || e == **a.phone_keyboard);
+    focused && document().has_focus().unwrap_or(false)
+}
+
+/// Whether `event` was dispatched to the screen (or to the phone keyboard's field, which
+/// stands for it).
+fn targets_screen(event: &Event) -> bool {
+    let a = app();
+    targets(event, &a.canvas_value()) || targets(event, &a.phone_keyboard)
 }
 
 // ---- keyboard ----
@@ -353,27 +413,37 @@ fn on_keyboard_key(event: &KeyboardEvent, is_down: bool) {
     let a = app();
     if !a.keyboard_usable() {
         return;
-    } else if is_paste_shortcut(event) {
+    }
+
+    let layout = selected_layout();
+    let scan_code = keys::hid_code_from_key_event(&event.code(), &event.key(), layout.as_deref());
+    let pressed = a.keyboard.pressed();
+    // The release of a key pressed on the remote computer always goes there, wherever the focus is.
+    let releases = !is_down && pressed.contains(&scan_code);
+    if !releases && !targets_screen(event) {
+        return;
+    }
+    if is_paste_shortcut(event) && !releases {
         // Not prevented, so the browser fires its paste event with the clipboard.
         if is_down && !event.repeat() {
             request_paste();
         }
         return;
-    } else if a.screen_canvas.content_editable() == "true" && !keys::is_non_char_input(event.ctrl_key(), event.alt_key(), &event.code(), &event.key()) {
-        if !is_down {
-            event.prevent_default();
+    }
+    if targets(event, &a.phone_keyboard) {
+        let shortcut = event.ctrl_key() || event.alt_key() || event.meta_key();
+        if !keys::is_non_char_input(shortcut, &event.code(), &event.key()) && !releases {
+            // Not prevented: it edits the field, and on_phone_input types the change.
+            debug(|| format!("{} {}", if is_down { "charinput:keydown" } else { "charinput:keyup" }, key_event_description(event)));
+            return;
         }
-        debug(|| format!("{} {}", if is_down { "charinput:keydown" } else { "charinput:keyup" }, key_event_description(event)));
-        return;
+        leave_phone_word();
     }
 
     event.prevent_default();
     if event.repeat() || event.key() == "Process" {
         return;
     }
-
-    let layout = selected_layout();
-    let scan_code = keys::hid_code_from_key_event(&event.code(), &event.key(), layout.as_deref());
     if a.released_for_paste.borrow_mut().remove(&scan_code) && !is_down {
         return;
     }
@@ -383,47 +453,87 @@ fn on_keyboard_key(event: &KeyboardEvent, is_down: bool) {
         let name = if event.code().is_empty() { event.key() } else { event.code() };
         console_warn(&format!("Key '{name}' has no scan code defined"));
     } else {
-        spawn(send_keys_with_update(vec![KeyEvent { scan_code, is_down, delay: None }]));
+        spawn(send_pressed_keys(keys::key_events(a.is_mac, event.meta_key(), scan_code, is_down, &pressed)));
     }
 }
 
-fn on_char_input(event: &InputEvent) {
-    if !app().keyboard_usable() {
+/// Empties the phone keyboard's field, with the caret at its end.
+fn clear_phone_field() {
+    let field = &app().phone_keyboard;
+    app().phone_field.take();
+    if field.value() != phone_keyboard::EMPTY {
+        field.set_value(phone_keyboard::EMPTY);
+    }
+    let end = phone_keyboard::EMPTY.encode_utf16().count() as u32;
+    let _ = field.set_selection_range(end, end);
+}
+
+fn phone_keyboard_open() -> bool {
+    document().active_element().is_some_and(|e| e == **app().phone_keyboard)
+}
+
+/// A click or a key may move the remote cursor away from the word in the field, which can then
+/// not be corrected. The field is emptied, unless the keyboard is composing the word in it.
+fn leave_phone_word() {
+    if !phone_keyboard_open() {
+        return;
+    }
+    if app().phone_composing.get() {
+        app().phone_field.borrow_mut().settle();
+    } else {
+        clear_phone_field();
+    }
+}
+
+/// `codes` as key events, for the state of Caps Lock at the remote computer. While a modifier
+/// is held they are a shortcut, which the Shift that undoes Caps Lock would change.
+fn typed_events(codes: Vec<Vec<u8>>, layout: &str, modifier_held: bool) -> Vec<KeyEvent> {
+    keys::codes_to_events(&keys::for_caps_lock(codes, layout, app().caps_lock.get() && !modifier_held))
+}
+
+fn modifier_held() -> bool {
+    app().keyboard.pressed().iter().any(|usage| MODIFIER_USAGES.contains(usage))
+}
+
+/// Repeats on the remote computer what the phone keyboard changed in its field; `committed` when
+/// it just ended the word it was composing.
+fn on_phone_input(committed: bool) {
+    let a = app();
+    if !a.keyboard_usable() {
+        clear_phone_field();
+        return;
+    }
+    let id = a.keyboard_layout_select.value();
+    if id.is_empty() {
+        clear_phone_field();
+        notice::show("Select the remote keyboard layout first (Settings > Keyboard).");
         return;
     }
     let Some(layout) = selected_layout() else {
-        notice::show("Select the remote keyboard layout first (Settings > Keyboard).");
+        // The field keeps what is typed until the layout arrives.
+        spawn(async move {
+            match load_layout(&id).await {
+                Ok(_) => on_phone_input(committed),
+                Err(e) => {
+                    clear_phone_field();
+                    notice::show(&format!("Could not load the keyboard layout: {e}"));
+                }
+            }
+        });
         return;
     };
 
-    let input_type = event.input_type();
-    let typed_key = match input_type.as_str() {
-        "deleteContentBackward" => Some("Backspace"),
-        "deleteContentForward" => Some("Delete"),
-        "insertLineBreak" | "insertParagraph" => Some("Enter"),
-        _ => None,
-    };
-    let typed_text: Vec<u16> = match input_type.as_str() {
-        "insertText" | "insertReplacementText" => event.data().unwrap_or_default().encode_utf16().collect(),
-        _ => Vec::new(),
-    };
-    let mut unsupported = Vec::new();
-    let codes = match typed_key {
-        Some(key) => {
-            let usage = keys::js_key_to_hid(key, "");
-            if usage == 0 { Vec::new() } else { vec![vec![usage]] }
-        }
-        None => keys::hid_codes_from_text(&typed_text, &layout, &mut unsupported),
-    };
-    debug(|| format!("charinput inputType={input_type} data={:?} scanCodes={codes:?}", event.data()));
-
-    if !unsupported.is_empty() {
-        notice::show(&format!("The remote layout cannot type {}", keys::characters_at(&typed_text, &unsupported)));
+    let value = a.phone_keyboard.value();
+    let edit = a.phone_field.borrow_mut().edit(&value, &layout, committed);
+    debug(|| format!("charinput value={value:?} scanCodes={:?}", edit.codes));
+    if !edit.unsupported.is_empty() {
+        notice::show(&format!("The remote layout cannot type {}", edit.unsupported));
     }
-    if codes.is_empty() {
-        console_warn(&format!("Input {input_type} with data '{}' has no scan code defined", event.data().unwrap_or_default()));
-    } else {
-        spawn(send_keys_with_update(keys::codes_to_events(&codes)));
+    if !edit.codes.is_empty() {
+        spawn(send_keys_with_update(typed_events(edit.codes, &id, modifier_held())));
+    }
+    if !a.phone_composing.get() && a.phone_field.borrow().between_words() {
+        clear_phone_field();
     }
 }
 
@@ -432,18 +542,23 @@ fn on_char_input(event: &InputEvent) {
 /// sent.
 async fn type_text(text: &str, release_held: bool) -> bool {
     let a = app();
-    let Some(layout) = selected_layout() else {
-        notice::show(if a.keyboard_layout_select.value().is_empty() {
-            "Select the remote keyboard layout first."
-        } else {
-            "The keyboard layout is still loading."
-        });
+    let id = a.keyboard_layout_select.value();
+    if id.is_empty() {
+        notice::show("Select the remote keyboard layout first.");
         return false;
+    }
+    let layout = match load_layout(&id).await {
+        Ok(layout) => layout,
+        Err(e) => {
+            notice::show(&format!("Could not load the keyboard layout: {e}"));
+            return false;
+        }
     };
 
     let text: Vec<u16> = text.replace("\r\n", "\n").replace('\r', "\n").encode_utf16().collect();
     let mut unsupported = Vec::new();
-    let typed = keys::codes_to_events(&keys::hid_codes_from_text(&text, &layout, &mut unsupported));
+    let codes = keys::hid_codes_from_text(&text, &layout, &mut unsupported);
+    let typed = typed_events(codes, &id, !release_held && modifier_held());
     if !unsupported.is_empty() {
         notice::show(&format!("Nothing sent: the remote layout cannot type {}", keys::characters_at(&text, &unsupported)));
         return false;
@@ -451,21 +566,17 @@ async fn type_text(text: &str, release_held: bool) -> bool {
         return false;
     }
 
-    let mut events = Vec::new();
     if release_held {
-        let held: Vec<u8> = MODIFIER_USAGES.iter().copied().filter(|u| a.keyboard_down.borrow().contains(u)).collect();
-        // Releasing Win or Alt alone opens Start or the menu bar; a Ctrl tap first prevents it.
-        if held.iter().any(|u| matches!(u, 226 | 227 | 230 | 231)) && !held.iter().any(|u| matches!(u, 224 | 228)) {
-            events.push(KeyEvent { scan_code: CONTROL_LEFT, is_down: true, delay: None });
-            events.push(KeyEvent { scan_code: CONTROL_LEFT, is_down: false, delay: None });
-        }
-        for usage in held {
-            events.push(KeyEvent { scan_code: usage, is_down: false, delay: None });
-            a.released_for_paste.borrow_mut().insert(usage);
-        }
+        let held = a.keyboard.held();
+        let modifiers: BTreeSet<u8> = held.iter().copied().filter(|usage| MODIFIER_USAGES.contains(usage)).collect();
+        let release = keys::release_keys(&modifiers, &held);
+        let released = in_order_with_clicks(!modifiers.is_empty(), move || a.keyboard.send(release));
+        // When it fails, so does the text behind it, which says so.
+        spawn(async move { drop(released.await) });
+        a.released_for_paste.borrow_mut().extend(modifiers);
     }
-    events.extend(typed);
-    send_keys_with_update(events).await;
+    let _on_the_way = OnTheWay::new(&a.texts_on_the_way);
+    send_keys_with_update(typed).await;
     true
 }
 
@@ -513,44 +624,71 @@ fn selected_layout() -> Option<Rc<KeyboardLayout>> {
 }
 
 /// Loads `/kvm/kbd/<id>.json` once; a failed load is tried again next time.
-async fn load_layout(id: &str) -> Res<()> {
-    if app().layouts.borrow().contains_key(id) {
-        return Ok(());
+async fn load_layout(id: &str) -> Res<Rc<KeyboardLayout>> {
+    let loaded = app().layouts.borrow().get(id).cloned();
+    if let Some(layout) = loaded {
+        return Ok(layout);
     }
     let response = fetch(&format!("/kvm/kbd/{id}.json"), Req { accept: Some("application/json"), ..Default::default() }).await?;
     crate::http::check_status(&response)?;
-    let layout = KeyboardLayout::parse(&crate::http::text(&response).await?)?;
-    app().layouts.borrow_mut().insert(id.to_owned(), Rc::new(layout));
-    Ok(())
+    let layout = Rc::new(KeyboardLayout::parse(&crate::http::text(&response).await?)?);
+    app().layouts.borrow_mut().insert(id.to_owned(), layout.clone());
+    Ok(layout)
 }
 
-/// Marks the pressed keys at once, sends `events` and unmarks the released keys once they
-/// reached the host.
-fn send_keys_with_update(events: Vec<KeyEvent>) -> impl std::future::Future<Output = ()> {
-    let a = app();
-    a.keyboard_down.borrow_mut().extend(events.iter().filter(|e| e.is_down).map(|e| e.scan_code));
+/// Sends `events`, marking the pressed keys on the panel at once and unmarking the released
+/// ones when they reached the host.
+fn send_keys_with_update(events: Vec<KeyEvent>) -> impl Future<Output = ()> {
+    let sent = app().keyboard.send(events);
     update_key_buttons();
     async move {
-        if let Err(e) = api::send_keyboard(events.clone()).await {
-            // The releases may not have reached the host: the keys stay down here, so leaving
-            // the page (or the next blur) sends a reset.
+        if let Err(e) = sent.await {
             notice::show(&format!("Keyboard input failed: {e}"));
-            update_key_buttons();
-            return;
         }
-        {
-            let mut down = app().keyboard_down.borrow_mut();
-            for event in events.iter().filter(|e| !e.is_down) {
-                down.remove(&event.scan_code);
-            }
-        }
-        update_key_buttons();
     }
+}
+
+/// Counts something on its way while it lives.
+struct OnTheWay(&'static Cell<u32>);
+
+impl OnTheWay {
+    fn new(count: &'static Cell<u32>) -> Self {
+        count.set(count.get() + 1);
+        Self(count)
+    }
+}
+
+impl Drop for OnTheWay {
+    fn drop(&mut self) {
+        self.0.set(self.0.get() - 1);
+    }
+}
+
+/// Queues keys with `send`. A modifier changes what a click does, so when they change one, the
+/// clicks made before reach the host first ([`send_pointer`] does the same the other way round).
+fn in_order_with_clicks<F: Future>(changes_modifiers: bool, send: impl FnOnce() -> F) -> impl Future<Output = F::Output> {
+    let a = app();
+    if changes_modifiers && a.clicks_on_the_way.get() > 0 {
+        a.keyboard.wait_for(&a.mouse);
+    }
+    let on_the_way = changes_modifiers.then(|| OnTheWay::new(&a.modifiers_on_the_way));
+    let sent = send();
+    async move {
+        let result = sent.await;
+        drop(on_the_way);
+        result
+    }
+}
+
+/// Sends keys the user pressed or released.
+fn send_pressed_keys(events: Vec<KeyEvent>) -> impl Future<Output = ()> {
+    let changes_modifiers = keys::changes_modifiers(&events, &app().keyboard.pressed());
+    in_order_with_clicks(changes_modifiers, || send_keys_with_update(events))
 }
 
 fn update_key_buttons() {
     let a = app();
-    let down = a.keyboard_down.borrow();
+    let down = a.keyboard.held();
     for (button, vkey) in &a.virtual_keys {
         let (name, toggle) = match vkey.strip_suffix(":toggle") {
             Some(name) => (name, true),
@@ -586,32 +724,28 @@ fn selected_pointer_type() -> PointerType {
     app().server_pointer_type.get()
 }
 
+/// The remote pixel at a point of the page, or the nearest one when it is outside the image.
+fn position_at(client_x: i32, client_y: i32) -> (f64, f64) {
+    let canvas = &app().screen_canvas;
+    let rect = canvas.get_bounding_client_rect();
+    (pixel_at(f64::from(client_x) - rect.left(), rect.width(), canvas.width()), pixel_at(f64::from(client_y) - rect.top(), rect.height(), canvas.height()))
+}
+
 fn set_pointer_position_from_mouse(event: &MouseEvent) {
     if !is_relative_pointer() {
-        let canvas = &app().screen_canvas;
-        let x = (f64::from(event.offset_x()) / f64::from(canvas.offset_width()) * f64::from(canvas.width())).round();
-        let y = (f64::from(event.offset_y()) / f64::from(canvas.offset_height()) * f64::from(canvas.height())).round();
-        app().pointer_position.set((x, y));
+        app().pointer_position.set(position_at(event.client_x(), event.client_y()));
     }
 }
 
-fn set_pointer_position_from_touch(touch: &Touch, delta: Option<(f64, f64)>) {
-    if !is_relative_pointer() {
-        let canvas = &app().screen_canvas;
-        let rect = canvas.get_bounding_client_rect();
-        let (w, h) = (f64::from(canvas.width()), f64::from(canvas.height()));
-        let position = match delta.filter(|(dx, dy)| dx.is_finite() && dy.is_finite()) {
-            Some((dx, dy)) => {
-                let (x, y) = app().pointer_position.get();
-                (x + (dx / rect.width() * w).round(), y + (dy / rect.height() * h).round())
-            }
-            None => (
-                ((f64::from(touch.client_x()) - rect.left()) / rect.width() * w).round(),
-                ((f64::from(touch.client_y()) - rect.top()) / rect.height() * h).round(),
-            ),
-        };
-        app().pointer_position.set(position);
-    }
+/// Moves the position as a finger moved (`dx`, `dy`) on the page.
+fn move_pointer_position(dx: f64, dy: f64) {
+    let canvas = &app().screen_canvas;
+    let rect = canvas.get_bounding_client_rect();
+    let (x, y) = app().pointer_position.get();
+    app().pointer_position.set((
+        clamp_to_screen(x + dx / rect.width() * f64::from(canvas.width()), canvas.width()),
+        clamp_to_screen(y + dy / rect.height() * f64::from(canvas.height()), canvas.height()),
+    ));
 }
 
 fn absolute_position() -> (Option<i16>, Option<i16>) {
@@ -624,8 +758,19 @@ fn absolute_position() -> (Option<i16>, Option<i16>) {
 }
 
 /// Sends pointer events, reporting failures (once per message) instead of dropping them silently.
+/// A click with Ctrl held waits until the Ctrl is there, and one made after it was released waits
+/// for the release.
 async fn send_pointer(events: Vec<PointerEventItem>) {
-    if let Err(e) = api::send_pointer(selected_pointer_type(), events).await {
+    let a = app();
+    let clicks = events.iter().any(|event| event.wheel.is_some() || !event.changes().is_empty());
+    if clicks && a.modifiers_on_the_way.get() > 0 {
+        a.mouse.wait_for(&a.keyboard);
+    }
+    let _on_the_way = clicks.then(|| OnTheWay::new(&a.clicks_on_the_way));
+    if events.iter().flat_map(Input::changes).any(|(_, is_down)| is_down) {
+        leave_phone_word();
+    }
+    if let Err(e) = app().mouse.send(events).await {
         notice::show(&format!("Mouse input failed: {e}"));
     }
 }
@@ -633,7 +778,9 @@ async fn send_pointer(events: Vec<PointerEventItem>) {
 /// Shows the mouse type the host sees, without sending anything.
 fn show_pointer_type(kind: PointerType) {
     let a = app();
-    a.server_pointer_type.set(kind);
+    if a.server_pointer_type.replace(kind) != kind {
+        a.mouse.forget();
+    }
     a.pointer_type_select.set_value(match kind {
         PointerType::BootMouse => "BootMouse",
         PointerType::AbsoluteMouse => "AbsoluteMouse",
@@ -743,17 +890,15 @@ fn on_mouse_move(event: &MouseEvent) {
         return;
     }
     debug(|| format!("mousemove {}", mouse_description(event)));
-    let item = match selected_pointer_type() {
-        PointerType::BootMouse => {
-            PointerEventItem { x: Some(event.movement_x().clamp(-127, 127) as i16), y: Some(event.movement_y().clamp(-127, 127) as i16), ..Default::default() }
-        }
+    let events = match selected_pointer_type() {
+        PointerType::BootMouse => relative_moves(event.movement_x(), event.movement_y()),
         PointerType::AbsoluteMouse => {
             set_pointer_position_from_mouse(event);
             let (x, y) = app().pointer_position.get();
-            PointerEventItem { x: coord(x), y: coord(y), ..Default::default() }
+            vec![PointerEventItem { x: coord(x), y: coord(y), ..Default::default() }]
         }
     };
-    spawn(send_pointer(vec![item]));
+    spawn(send_pointer(events));
 }
 
 fn on_touch_pointer_move(touch: &Touch) {
@@ -765,28 +910,20 @@ fn on_touch_pointer_move(touch: &Touch) {
     debug(|| format!("touch:mousemove clientX={client_x} clientY={client_y}"));
 
     let (last_x, last_y) = a.last_move_position.get();
-    let (mut dx, mut dy) = ((client_x - last_x).round(), (client_y - last_y).round());
+    let (dx, dy) = ((client_x - last_x).round(), (client_y - last_y).round());
     a.last_move_position.set((client_x, client_y));
 
     let events = match selected_pointer_type() {
-        PointerType::BootMouse => {
-            let mut events = Vec::new();
-            while dx.is_finite() && dy.is_finite() && (dx != 0.0 || dy != 0.0) {
-                let (x, y) = (dx.clamp(-127.0, 127.0), dy.clamp(-127.0, 127.0));
-                dx -= x;
-                dy -= y;
-                events.push(PointerEventItem { x: Some(x as i16), y: Some(y as i16), ..Default::default() });
-            }
-            events
-        }
+        // Without a last position (NaN) this is no movement.
+        PointerType::BootMouse => relative_moves(dx as i32, dy as i32),
         PointerType::AbsoluteMouse => {
             let (x, y) = a.pointer_position.get();
             if x.is_nan() || y.is_nan() {
-                set_pointer_position_from_touch(touch, None);
+                a.pointer_position.set(position_at(touch.client_x(), touch.client_y()));
             } else if dx.is_nan() || dy.is_nan() {
                 return;
             } else {
-                set_pointer_position_from_touch(touch, Some((dx, dy)));
+                move_pointer_position(dx, dy);
             }
             let (x, y) = a.pointer_position.get();
             vec![PointerEventItem { x: coord(x), y: coord(y), ..Default::default() }]
@@ -811,7 +948,8 @@ async fn on_change_pointer_type() {
         return;
     }
     a.pointer_type_select.set_disabled(true);
-    match api::reset_pointer(wanted, true).await {
+    let _ = a.mouse.release_all().await;
+    match api::switch_pointer(wanted).await {
         Ok(()) => show_pointer_type(wanted),
         Err(e) => {
             notice::show(&format!("Could not switch the mouse type: {e}"));
@@ -823,21 +961,32 @@ async fn on_change_pointer_type() {
 
 async fn release_all_input() {
     let a = app();
-    let keys_down = !a.keyboard_down.borrow().is_empty();
-    if keys_down {
-        a.keyboard_down.borrow_mut().clear();
-        update_key_buttons();
-        if let Err(e) = api::reset_keyboard().await {
-            notice::show(&format!("Could not release the keys: {e}"));
-        }
+    let modifier_held = a.keyboard.held().iter().any(|usage| MODIFIER_USAGES.contains(usage));
+    let keys = in_order_with_clicks(modifier_held, || a.keyboard.release_all());
+    let buttons = release_buttons();
+    if let Err(e) = keys.await {
+        notice::show(&format!("Could not release the keys: {e}"));
     }
-    let buttons_down = !a.pointer_down.borrow().is_empty();
-    if buttons_down {
-        a.pointer_down.borrow_mut().clear();
-        if let Err(e) = api::release_pointer(selected_pointer_type()).await {
+    buttons.await;
+}
+
+/// Sends the release of every mouse button held at once, and waits for it.
+fn release_buttons() -> impl Future<Output = ()> {
+    let a = app();
+    a.pointer_down.borrow_mut().clear();
+    let released = a.mouse.release_all();
+    async move {
+        if let Err(e) = released.await {
             notice::show(&format!("Could not release the mouse buttons: {e}"));
         }
     }
+}
+
+/// The page is going (closed, reloaded or left): what it holds would stay held.
+fn release_all_input_on_exit() {
+    let a = app();
+    a.keyboard.release_on_exit();
+    a.mouse.release_on_exit();
 }
 
 async fn lock_pointer_if_necessary() {
@@ -935,6 +1084,7 @@ fn on_agents_state(state: &AgentsStateResponse) {
 
 fn on_keyboard_leds_change(leds: &KeyboardLedsResponse) {
     let a = app();
+    a.caps_lock.set(leds.caps_lock);
     for (button, on) in [(&a.caps_lock_button, leds.caps_lock), (&a.num_lock_button, leds.num_lock)] {
         toggle_class(button, "locked", on);
         let _ = button.set_attribute("aria-pressed", if on { "true" } else { "false" });
@@ -1008,19 +1158,16 @@ fn init() {
     });
     on(&a.mjpeg_quality_input, "input", Opts::default(), |_: Event| set_quality_range(&app().mjpeg_quality_input.value()));
 
-    settings::link_input("jpegQuality", &a.mjpeg_quality_input, |value, done| {
-        let number = value.as_number();
-        set_quality_range(&js_num(number));
-        if done {
-            let a = app();
-            let restart = {
-                let mut video = a.video.borrow_mut();
-                video.quality = Some(number);
-                video.active == Some(Active::Jpeg)
-            };
-            if restart {
-                a.abort_video();
-            }
+    settings::link_number("jpegQuality", &a.mjpeg_quality_input, 1..=100, |quality| {
+        let a = app();
+        set_quality_range(&quality.to_string());
+        let restart = {
+            let mut video = a.video.borrow_mut();
+            video.quality = Some(quality);
+            video.active == Some(Active::Jpeg)
+        };
+        if restart {
+            a.restart_video();
         }
     });
 
@@ -1032,7 +1179,7 @@ fn init() {
             video.active == Some(Active::Jpeg)
         };
         if restart {
-            a.abort_video();
+            a.restart_video();
         }
     });
 
@@ -1046,10 +1193,9 @@ fn init() {
                 _ => Codec::Auto,
             };
             // Choosing a codec again retries H.264.
-            video.h264_unavailable = h264_unsupported_reason();
-            video.h264_failures = 0;
+            video.h264 = H264::new(webrtc::unsupported_reason());
         }
-        a.abort_video();
+        a.restart_video();
     });
 
     settings::link_visibility_toggle("showToolPanel", &a.toolbar_handle, &a.toolbar_panel, "closed", |_| {
@@ -1082,12 +1228,8 @@ fn init() {
 
     on(&a.retry_video_button, "click", Opts::default(), |_: Event| {
         let a = app();
-        a.video.borrow_mut().h264_failures = 0;
-        a.abort_video();
-        let retry = a.video.borrow_mut().retry_now.take();
-        if let Some(retry) = retry {
-            let _ = retry.call0(&JsValue::NULL);
-        }
+        a.video.borrow_mut().h264 = H264::new(webrtc::unsupported_reason());
+        a.restart_video();
     });
 
     for name in ["contextmenu", "cut", "copy", "drop", "dragover"] {
@@ -1123,6 +1265,8 @@ fn init() {
                 Ok(result) => {
                     if await_if_promise(result).await.is_err() {
                         notice::show("The browser refused to change full screen mode.");
+                    } else if document().fullscreen_element().is_some() {
+                        lock_keyboard().await;
                     }
                 }
                 Err(_) => notice::show("Full screen is unavailable in this browser."),
@@ -1159,10 +1303,15 @@ fn init() {
                 if !a.usb_attached.get() {
                     return;
                 }
-                let _ = a.screen_canvas.focus();
-                let events = keys::sequence_events(&vkey, &a.keyboard_down.borrow(), Some(20));
+                if !screen_has_focus() {
+                    let _ = a.screen_canvas.focus();
+                }
+                let events = keys::sequence_events(&vkey, &a.keyboard.held(), Some(20));
                 match events {
-                    Ok(events) => send_keys_with_update(events).await,
+                    Ok(events) => {
+                        leave_phone_word();
+                        send_pressed_keys(events).await;
+                    }
                     Err(e) => console_error(&e),
                 }
             }
@@ -1175,10 +1324,12 @@ fn init() {
         if !a.keyboard_usable() {
             return;
         }
-        let editable = if a.screen_canvas.content_editable() == "true" { "false" } else { "true" };
-        a.screen_canvas.set_content_editable(editable);
-        let _ = a.screen_canvas.focus();
+        let _ = if phone_keyboard_open() { a.screen_canvas.focus() } else { a.phone_keyboard.focus() };
     };
+    // A key of the panel does not take the focus from the screen, which would close the keyboard.
+    for button in a.virtual_keys.iter().map(|(button, _)| button).chain([&a.soft_keyboard_button]) {
+        on(button, "mousedown", Opts::default(), |event: Event| event.prevent_default());
+    }
     on_touch_click(&a.screen_container, |event| event.touches().length() == 3, toggle_soft_keyboard);
     on(&a.soft_keyboard_button, "click", Opts::default(), move |_: Event| toggle_soft_keyboard());
 
@@ -1226,6 +1377,17 @@ fn init() {
     });
 }
 
+/// In full screen, keys the browser or the system would take (Esc, Ctrl+W, Alt+Tab, Win) go to
+/// the page where the browser offers it (Chromium), until full screen ends.
+async fn lock_keyboard() {
+    let keyboard = Reflect::get(&window().navigator(), &"keyboard".into()).unwrap_or(JsValue::UNDEFINED);
+    if let Ok(locked) = call_method(&keyboard, "lock", &[])
+        && let Err(e) = await_if_promise(locked).await
+    {
+        console_warn(&format!("The browser keeps its keyboard shortcuts: {}", error_message(&e)));
+    }
+}
+
 fn link_css_class(name: &'static str, input: &HtmlInputElement, target: &HtmlElement, inverse: bool) {
     let (input_el, target) = (input.clone(), target.clone());
     let update = move || {
@@ -1250,6 +1412,7 @@ fn init_settings_drawer() {
         on(&button, "click", Opts::default(), move |_: Event| {
             if drawer.show_modal().is_ok() {
                 let _ = drawer.append_child(&notices);
+                on_settings_section_shown();
             }
         });
     }
@@ -1280,31 +1443,53 @@ fn init_settings_drawer() {
                 set_attr(&button, "aria-current", selected.then_some("true"));
             }
             by_id::<HtmlElement>("settingsContent").set_scroll_top(0);
+            on_settings_section_shown();
         });
+    }
+}
+
+fn on_settings_section_shown() {
+    if !has_class(&by_id::<HtmlElement>("settings-network"), "hidden") {
+        pi_settings::on_network_opened();
     }
 }
 
 fn init_keyboard_listeners() {
     let a = app();
     on(&window(), "keydown", CAPTURE, |event: KeyboardEvent| {
-        if targets(&event, &app().canvas_value()) {
+        if targets_screen(&event) {
             event.stop_propagation();
             on_keyboard_key(&event, true);
         }
     });
     on(&window(), "keyup", CAPTURE, |event: KeyboardEvent| {
-        if targets(&event, &app().canvas_value()) {
+        if targets_screen(&event) {
             event.stop_propagation();
-        } else if app().keyboard_down.borrow().is_empty() {
-            return;
         }
         on_keyboard_key(&event, false);
     });
-    on(&a.screen_canvas, "beforeinput", Opts::default(), |event: InputEvent| {
-        event.prevent_default();
-        event.stop_propagation();
-        lock_scroll_temporarily(&app().screen_container, 50);
-        on_char_input(&event);
+
+    let field = &a.phone_keyboard;
+    on(field, "focus", Opts::default(), |_: Event| clear_phone_field());
+    on(field, "input", Opts::default(), |_: Event| {
+        let a = app();
+        if a.phone_composing.get() && a.phone_field.borrow().cuts_settled(&a.phone_keyboard.value()) {
+            // A Backspace, or a correction that ends the word: then compositionend comes right
+            // after, and types it.
+            set_timeout(0, || {
+                if app().phone_composing.get() {
+                    on_phone_input(false);
+                }
+            });
+        } else {
+            on_phone_input(false);
+        }
+    });
+    on(field, "compositionstart", Opts::default(), |_: Event| app().phone_composing.set(true));
+    on(field, "compositionend", Opts::default(), |_: Event| {
+        app().phone_composing.set(false);
+        // Browsers differ in whether the last input event comes before or after this one.
+        set_timeout(0, || on_phone_input(true));
     });
 }
 
@@ -1312,11 +1497,27 @@ fn reset_last_move() {
     app().last_move_position.set((f64::NAN, f64::NAN));
 }
 
+/// The touches turned out to be no tap, long press or drag (a pinch, or the system took them).
+fn cancel_gesture() {
+    let t = &app().touches;
+    t.start.set(None);
+    for timeout in [&t.left_click_timeout, &t.right_click_timeout] {
+        clear_timeout(timeout.replace(0));
+    }
+    reset_last_move();
+}
+
 fn init_pointer_listeners() {
     let a = app();
     let canvas = &a.screen_canvas;
 
-    on(canvas, "mousemove", Opts::default(), |event: MouseEvent| on_mouse_move(&event));
+    // On the window: a drag goes on beside the image, along its edge.
+    on(&window(), "mousemove", Opts::default(), |event: MouseEvent| {
+        let a = app();
+        if targets(&event, &a.canvas_value()) || !a.pointer_down.borrow().is_empty() {
+            on_mouse_move(&event);
+        }
+    });
 
     on(canvas, "mousedown", CAPTURE, |event: MouseEvent| {
         if !screen_has_focus() {
@@ -1372,7 +1573,7 @@ fn init_pointer_listeners() {
                 }));
             }
         } else {
-            t.start.set(None);
+            cancel_gesture();
         }
     });
 
@@ -1413,6 +1614,11 @@ fn init_pointer_listeners() {
         }
     });
 
+    on(canvas, "touchcancel", Opts::default(), |_: Event| {
+        cancel_gesture();
+        spawn(release_buttons());
+    });
+
     on(canvas, "touchmove", Opts::default(), |event: TouchEvent| {
         let t = &app().touches;
         if event.touches().length() == 1 && event.target_touches().length() == 1 {
@@ -1435,9 +1641,15 @@ fn init_pointer_listeners() {
         if !a.video_live.get() {
             return;
         }
+        let mut wheel = a.wheel.get();
+        let notches = wheel.notches(event.delta_y(), event.delta_mode(), now());
+        a.wheel.set(wheel);
+        if notches == 0 {
+            return;
+        }
         set_pointer_position_from_mouse(&event);
         let (x, y) = absolute_position();
-        spawn(send_pointer(vec![PointerEventItem { wheel: Some(api::wheel_amount(event.delta_y())), x, y, ..Default::default() }]));
+        spawn(send_pointer(vec![PointerEventItem { wheel: Some(notches), x, y, ..Default::default() }]));
     });
 
     on(canvas, "focus", Opts::default(), |_: Event| {
@@ -1461,24 +1673,22 @@ fn init_pointer_listeners() {
         }
     });
 
-    on(canvas, "blur", Opts::default(), |_: Event| {
-        let a = app();
-        let active: Option<Node> = document().active_element().map(Into::into);
-        if !a.screen_container.contains(active.as_ref()) {
-            set_timeout(10, || {
-                if !screen_has_focus() {
-                    app().screen_canvas.set_content_editable("false");
-                }
-            });
-            set_timeout(500, || {
-                if !screen_has_focus() {
-                    spawn(release_all_input());
-                }
-            });
-        }
-    });
+    for element in [canvas.unchecked_ref::<HtmlElement>(), a.phone_keyboard.unchecked_ref()] {
+        on(element, "blur", Opts::default(), |_: Event| {
+            let a = app();
+            let active: Option<Node> = document().active_element().map(Into::into);
+            if !a.screen_container.contains(active.as_ref()) {
+                set_timeout(500, || {
+                    if !screen_has_focus() {
+                        spawn(release_all_input());
+                    }
+                });
+            }
+        });
+    }
 
     on(&window(), "blur", Opts::default(), |_: Event| spawn(release_all_input()));
+    on(&window(), "pagehide", Opts::default(), |_: Event| release_all_input_on_exit());
 }
 
 // ---- video ----
@@ -1500,7 +1710,56 @@ async fn request_wake_lock() -> Option<JsValue> {
     }
 }
 
-/// Waits `ms`, or less when the Retry button is clicked.
+/// Keeps this computer's screen on while the video is live. Browsers drop the lock when the
+/// page hides, so it is asked for again when it shows.
+async fn hold_wake_lock() {
+    if let Some(lock) = request_wake_lock().await {
+        let a = app();
+        release_wake_lock(if a.video_live.get() { a.wake_lock.replace(Some(lock)) } else { Some(lock) });
+    }
+}
+
+fn release_wake_lock(lock: Option<JsValue>) {
+    if let Some(lock) = lock
+        && let Ok(released) = call_method(&lock, "release", &[])
+        && let Ok(promise) = released.dyn_into::<Promise>()
+    {
+        ignore(&promise);
+    }
+}
+
+/// Stops the stream while the page is hidden (nobody sees it, and a hidden page draws no
+/// H.264 frame): at once when it shows nothing yet, else after [`HIDDEN_STREAM_MS`].
+fn stop_video_while_hidden() {
+    let timer = Cell::new(0);
+    on(&document(), "visibilitychange", Opts::default(), move |_: Event| {
+        clear_timeout(timer.replace(0));
+        let a = app();
+        if !document().hidden() {
+            if a.video_live.get() {
+                spawn(hold_wake_lock());
+            }
+        } else if a.video_live.get() {
+            timer.set(set_timeout(HIDDEN_STREAM_MS, || app().abort_video()));
+        } else {
+            a.abort_video();
+        }
+    });
+}
+
+async fn wait_until_shown() {
+    while document().hidden() {
+        let mut _shown = None;
+        let changed = Promise::new(&mut |resolve, _| {
+            _shown = Some(listener(&document(), "visibilitychange", Opts::default(), move |_: Event| {
+                let _ = resolve.call0(&JsValue::NULL);
+            }));
+        });
+        let _ = JsFuture::from(changed).await;
+    }
+}
+
+/// Waits `ms`, or less when the video is restarted.
 async fn wait_for_retry(ms: i32) {
     let promise = Promise::new(&mut |resolve, _| {
         app().video.borrow_mut().retry_now = Some(resolve.clone());
@@ -1512,22 +1771,11 @@ async fn wait_for_retry(ms: i32) {
     app().video.borrow_mut().retry_now = None;
 }
 
-/// Keeps a screen stream running: H.264 when it can, else JPEG, reconnecting after a failure
-/// with a growing wait.
+/// Keeps a screen stream running while the page shows: H.264 when it can, else JPEG,
+/// reconnecting after a failure with a growing wait.
 async fn run_video() {
     let a = app();
-    let wake: Rc<RefCell<Option<JsValue>>> = Rc::new(RefCell::new(None));
-    let release_wake = {
-        let wake = wake.clone();
-        move || {
-            if let Some(lock) = wake.borrow_mut().take()
-                && let Ok(released) = call_method(&lock, "release", &[])
-                && let Ok(promise) = released.dyn_into::<Promise>()
-            {
-                ignore(&promise);
-            }
-        }
-    };
+    stop_video_while_hidden();
     // Streams in a row that ended or failed before showing a frame: the retry waits longer each time.
     let failures = Rc::new(Cell::new(0u32));
     let ever_live = Rc::new(Cell::new(false));
@@ -1535,16 +1783,6 @@ async fn run_video() {
     let first_frame_timer = Rc::new(Cell::new(0));
 
     let hooks = Hooks {
-        on_ready: {
-            let wake = wake.clone();
-            Rc::new(move || {
-                let wake = wake.clone();
-                Box::pin(async move {
-                    let lock = request_wake_lock().await;
-                    *wake.borrow_mut() = lock;
-                })
-            })
-        },
         on_first_frame: {
             let (failures, ever_live, got_frame, first_frame_timer) = (failures.clone(), ever_live.clone(), got_frame.clone(), first_frame_timer.clone());
             Rc::new(move || {
@@ -1553,8 +1791,14 @@ async fn run_video() {
                 ever_live.set(true);
                 failures.set(0);
                 let a = app();
-                a.video.borrow_mut().h264_failures = 0;
+                {
+                    let mut video = a.video.borrow_mut();
+                    if video.active == Some(Active::H264) {
+                        video.h264.on_frame();
+                    }
+                }
                 a.video_live.set(true);
+                spawn(hold_wake_lock());
                 set_video_failed(false, None);
                 set_attr(&body(), "data-video-state", Some("live"));
                 update_resolution();
@@ -1567,17 +1811,18 @@ async fn run_video() {
     };
 
     loop {
-        let use_h264 = {
-            let video = a.video.borrow();
-            video.codec != Codec::Jpeg && video.h264_unavailable.is_empty()
-        };
         got_frame.set(false);
         a.video_live.set(false);
         if ever_live.get() {
             // The canvas keeps the last image: say it is not live, and hold pointer input until the new stream paints.
             set_video_retrying();
         }
+        wait_until_shown().await;
 
+        let use_h264 = {
+            let video = a.video.borrow();
+            video.codec != Codec::Jpeg && video.h264.unavailable().is_none()
+        };
         let stalled = Rc::new(Cell::new(false));
         let controller = AbortController::new().expect("AbortController");
         a.video.borrow_mut().abort = controller.clone();
@@ -1640,8 +1885,11 @@ async fn run_video() {
         };
 
         clear_timeout(first_frame_timer.get());
-        release_wake();
         a.video_live.set(false);
+        release_wake_lock(a.wake_lock.take());
+        if !use_h264 && (stalled.get() || !a.video_aborted()) {
+            a.video.borrow_mut().h264.on_jpeg_end(webrtc::unsupported_reason());
+        }
         match result {
             Ok(()) => {
                 // A stream that ended after showing frames (the server restarted): reconnect
@@ -1653,24 +1901,20 @@ async fn run_video() {
             }
             Err(mut e) => {
                 if stalled.get() {
-                    e = VideoError::Other(format!("{} stream showed no frame in 10 seconds", if use_h264 { "The H.264" } else { "The JPEG" }));
+                    let message = format!("{} stream showed no frame in 10 seconds", if use_h264 { "The H.264" } else { "The JPEG" });
+                    e = if matches!(e, VideoError::Unreachable(_)) { VideoError::Unreachable(message) } else { VideoError::Other(message) };
+                }
+                let failed = stalled.get() || !a.video_aborted();
+                if use_h264 && failed {
+                    let mut video = a.video.borrow_mut();
+                    let auto = video.codec == Codec::Auto;
+                    video.h264.on_failure(&e, auto);
                 }
                 if let VideoError::Unavailable(message) = &e {
-                    // Stays on JPEG for this page; choosing a codec again retries.
+                    // JPEG takes over at once.
                     console_warn(message);
-                    a.video.borrow_mut().h264_unavailable = message.clone();
-                } else if stalled.get() || !a.video_aborted() {
+                } else if failed {
                     console_error(e.message());
-                    {
-                        // Only Auto falls back to JPEG: a codec picked by hand keeps being retried.
-                        let mut video = a.video.borrow_mut();
-                        if use_h264 {
-                            video.h264_failures += 1;
-                            if video.h264_failures >= 3 && video.codec == Codec::Auto {
-                                video.h264_unavailable = "the stream failed 3 times".into();
-                            }
-                        }
-                    }
                     set_video_failed(true, Some(e.message()));
                     failures.set(failures.get() + 1);
                     let wait = (1000u64 << (failures.get() - 1).min(4)).min(10000) as i32;
@@ -1689,7 +1933,7 @@ async fn stream_jpeg(signal: &web_sys::AbortSignal, hooks: &Hooks) -> Res<()> {
     };
     let mut params = Vec::new();
     if let Some(quality) = quality {
-        params.push(("quality", js_num(quality)));
+        params.push(("quality", quality.to_string()));
     }
     if let Some(subsampling) = subsampling {
         params.push(("subsampling", subsampling));
@@ -1731,34 +1975,23 @@ async fn stream_jpeg(signal: &web_sys::AbortSignal, hooks: &Hooks) -> Res<()> {
 async fn run_server_events() {
     let queue_id = RefCell::new(None);
     loop {
-        let result: Res<()> = async {
-            on_kvm_info(&api::kvm_info().await?);
-            on_usb_state_change(&api::usb_state().await?);
-            on_keyboard_leds_change(&api::keyboard_leds().await?);
-            api::poll_events(
-                &queue_id,
-                |event| {
-                    debug(|| format!("server event {event:?}"));
-                    match event {
-                        KvmEvent::UsbState(state) => on_usb_state_change(&state),
-                        KvmEvent::KeyboardLeds(leds) => on_keyboard_leds_change(&leds),
-                        KvmEvent::AgentsState(state) => on_agents_state(&state),
-                    }
-                },
-                async || {
-                    let refreshed: Res<()> = async {
-                        on_kvm_info(&api::kvm_info().await?);
-                        on_usb_state_change(&api::usb_state().await?);
-                        Ok(())
-                    }
-                    .await;
-                    if let Err(e) = refreshed {
-                        console_error(&e);
-                    }
-                },
-            )
-            .await
-        }
+        let result = api::poll_events(
+            &queue_id,
+            |event| {
+                debug(|| format!("server event {event:?}"));
+                match event {
+                    KvmEvent::UsbState(state) => on_usb_state_change(&state),
+                    KvmEvent::KeyboardLeds(leds) => on_keyboard_leds_change(&leds),
+                    KvmEvent::AgentsState(state) => on_agents_state(&state),
+                }
+            },
+            async || {
+                on_kvm_info(&api::kvm_info().await?);
+                on_usb_state_change(&api::usb_state().await?);
+                on_keyboard_leds_change(&api::keyboard_leds().await?);
+                Ok(())
+            },
+        )
         .await;
         if let Err(e) = result {
             console_error(&e);

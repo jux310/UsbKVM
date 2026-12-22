@@ -15,4 +15,5 @@ path = "src/main.rs"
 [dependencies]
 base64 = "0.22"
 serde_json = "1"
-ureq = { version = "3", default-features = false, features = ["rustls", "json"] }
+# Below 3.6, whose `rustls` feature builds aws-lc (C code, cmake) instead of ring.
+ureq = { version = ">=3.5.2, <3.6", default-features = false, features = ["rustls", "json"] }

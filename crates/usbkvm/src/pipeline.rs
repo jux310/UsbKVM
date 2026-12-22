@@ -6,7 +6,7 @@
 //! adapter wiring).
 
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use bytes::Bytes;
@@ -105,9 +105,8 @@ struct PublishObserver {
 }
 
 impl Observer for PublishObserver {
-    fn frame_sync<'a>(&self, _shared: &'a SharedDevice, mut device: MutexGuard<'a, Device>) -> MutexGuard<'a, Device> {
-        self.publisher.on_frame_sync(&mut View(&mut device));
-        device
+    fn frame_sync(&self, device: &mut Device) {
+        self.publisher.on_frame_sync(&mut View(device));
     }
 
     fn transfer_processed(&self, info: TransferInfo) {
@@ -189,6 +188,15 @@ impl Decoder {
         }
     }
 
+    /// Drops the unfinished command waiting for the next transfer, once every submitted
+    /// transfer has been applied: the host went away and will not send the rest.
+    pub fn discard_carry(&mut self) {
+        match self {
+            Decoder::Sequential(d) => d.discard_carry(),
+            Decoder::Parallel(d) => d.discard_carry(),
+        }
+    }
+
     /// The unfinished command waiting for the next transfer (after [`Self::flush`]).
     pub fn carry(&self) -> Vec<u8> {
         match self {
@@ -208,7 +216,6 @@ pub struct Pipeline {
     workers: usize,
     rects: RectStreamHub,
     h264: H264Hub,
-    video_totals: Mutex<video::stats::VideoStats>,
 }
 
 impl Pipeline {
@@ -233,26 +240,16 @@ impl Pipeline {
             parallel: workers > 0,
             log: Mutex::new(DecodeLog { last_check: Instant::now(), last_error_log: None, errors: 0 }),
         });
-        Arc::new(Pipeline {
-            rects: RectStreamHub::new(store.clone()),
-            h264,
-            shared,
-            store,
-            publisher,
-            counters,
-            observer,
-            workers,
-            video_totals: Mutex::new(Default::default()),
-        })
+        Arc::new(Pipeline { rects: RectStreamHub::new(store.clone()), h264, shared, store, publisher, counters, observer, workers })
     }
 
-    /// A decoder feeding this pipeline: parallel with `--decode-workers` > 0.
     /// Publishes the framebuffer as if the host had just synced (after a restart in place).
     pub fn publish_now(&self) {
         self.publisher.on_frame_sync(&mut View(&mut self.shared.lock()));
         self.publisher.on_transfer_processed(true, false);
     }
 
+    /// A decoder feeding this pipeline: parallel with `--decode-workers` > 0.
     pub fn decoder(&self) -> Decoder {
         if self.workers > 0 {
             println!("Decoding DisplayLink transfers on {} worker thread(s)", self.workers);
@@ -348,38 +345,7 @@ impl Video for Pipeline {
 
 impl StatisticsSource for Pipeline {
     fn snapshot(&self) -> Statistics {
-        let v = {
-            let mut totals = self.video_totals.lock().unwrap_or_else(|e| e.into_inner());
-            let new = video::stats::take();
-            macro_rules! acc {
-                ($($f:ident),*) => { $(totals.$f += new.$f;)* };
-            }
-            acc!(
-                frames_copied,
-                frame_copy_ns,
-                publish_wait_ns,
-                full_diffs,
-                sync_timeouts,
-                sync_publishes,
-                decoder_stall_ns,
-                partial_diffs_checked,
-                partial_diff_mismatches,
-                video_frames_encoded,
-                video_encode_ns,
-                video_rects,
-                video_bytes,
-                video_latency_ns,
-                video_latency_samples,
-                h264_frames,
-                h264_key_frames,
-                h264_encode_ns,
-                h264_prepare_ns,
-                h264_bytes,
-                h264_latency_ns,
-                h264_latency_samples
-            );
-            *totals
-        };
+        let v = video::stats::totals();
         let c = &self.counters;
         let get = |a: &AtomicU64| a.load(Ordering::Relaxed);
         Statistics {
@@ -406,7 +372,6 @@ impl StatisticsSource for Pipeline {
             total_h264_frames: v.h264_frames,
             total_h264_key_frames: v.h264_key_frames,
             total_h264_encode_time: v.h264_encode_ns,
-            total_h264_prepare_time: v.h264_prepare_ns,
             total_h264_bytes: v.h264_bytes,
             total_h264_latency: v.h264_latency_ns,
             total_h264_latency_samples: v.h264_latency_samples,

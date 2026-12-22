@@ -18,10 +18,17 @@ use std::time::{Duration, Instant};
 
 const MAX_QUEUED_BYTES: usize = 48 * 1024 * 1024;
 
+/// How long [`Recorder::finish`] waits for the disk: with the rest of a stop it stays below
+/// the service's `TimeoutStopSec`.
+const FINISH_TIMEOUT: Duration = Duration::from_secs(10);
+
 struct State {
     queue: VecDeque<Vec<u8>>,
+    /// In the queue and in the write under way.
     queued_bytes: usize,
     recording: bool,
+    /// The writer is done: everything queued is in the file, or the disk failed.
+    written: bool,
 }
 
 pub struct Recorder {
@@ -52,13 +59,13 @@ impl Recorder {
         std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
         let file = BufWriter::with_capacity(1 << 20, options.open(path)?);
         let recorder = Arc::new(Recorder {
-            state: Mutex::new(State { queue: VecDeque::new(), queued_bytes: 0, recording: true }),
+            state: Mutex::new(State { queue: VecDeque::new(), queued_bytes: 0, recording: true, written: false }),
             wake: Condvar::new(),
             start: Instant::now(),
             limit,
         });
         let writer = recorder.clone();
-        std::thread::Builder::new().name("DL recorder".into()).spawn(move || writer.write_queue(file))?;
+        std::thread::Builder::new().name("DL recorder".into()).spawn(move || writer.write(file))?;
         Ok(recorder)
     }
 
@@ -90,17 +97,40 @@ impl Recorder {
         println!("Recording stopped: {reason}");
     }
 
-    /// Stops recording and lets the writer flush what is queued.
+    /// Stops recording and waits until what is queued is in the file (10 s at most), as the
+    /// process exits next. Blocking.
     pub fn finish(&self) {
+        self.finish_within(FINISH_TIMEOUT);
+    }
+
+    fn finish_within(&self, timeout: Duration) -> bool {
         let mut state = self.state.lock().unwrap();
         if state.recording {
             Self::stop(&mut state, "finished");
         }
-        drop(state);
-        self.wake.notify_one();
+        self.wake.notify_all();
+        let (state, _) = self.wake.wait_timeout_while(state, timeout, |s| !s.written).unwrap();
+        if !state.written {
+            println!("The end of the recording is missing: the disk did not take the last {} kB or more in {timeout:?}", state.queued_bytes / 1000);
+        }
+        state.written
     }
 
-    fn write_queue(&self, mut file: BufWriter<File>) {
+    /// The writer thread.
+    fn write(&self, mut file: BufWriter<File>) {
+        let result = self.write_queue(&mut file).and_then(|()| file.flush());
+        let mut state = self.state.lock().unwrap();
+        if let Err(e) = result {
+            Self::stop(&mut state, &format!("disk error: {e}"));
+            state.queue.clear();
+            state.queued_bytes = 0;
+        }
+        state.written = true;
+        self.wake.notify_all();
+    }
+
+    /// Writes transfers until recording stops and the queue is empty.
+    fn write_queue(&self, file: &mut BufWriter<File>) -> std::io::Result<()> {
         loop {
             let mut idle = false;
             let item = {
@@ -110,29 +140,20 @@ impl Recorder {
                     idle = state.queue.is_empty();
                 }
                 if state.queue.is_empty() && !state.recording {
-                    break;
+                    return Ok(());
                 }
-                let item = state.queue.pop_front();
-                if let Some(item) = &item {
-                    state.queued_bytes -= item.len();
-                }
-                item
+                state.queue.pop_front()
             };
 
-            let result = match item {
-                Some(item) => file.write_all(&item),
-                None if idle => file.flush(),
-                None => Ok(()),
-            };
-            if let Err(e) = result {
-                let mut state = self.state.lock().unwrap();
-                Self::stop(&mut state, &format!("disk error: {e}"));
-                state.queue.clear();
-                state.queued_bytes = 0;
-                break;
+            match item {
+                Some(item) => {
+                    file.write_all(&item)?;
+                    self.state.lock().unwrap().queued_bytes -= item.len();
+                }
+                None if idle => file.flush()?,
+                None => {}
             }
         }
-        let _ = file.flush();
     }
 }
 
@@ -140,31 +161,51 @@ impl Recorder {
 mod tests {
     use super::*;
 
+    fn temp_dir(name: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!("usbkvm-rec-{name}-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
     #[test]
     fn records_and_reads_back() {
-        let dir = std::env::temp_dir().join(format!("usbkvm-rec-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
+        let dir = temp_dir("read");
         let path = dir.join("rec.bin");
         let recorder = Recorder::start(&path, None).unwrap();
         recorder.record(b"hello");
         recorder.record(b"");
-        recorder.record(&[7u8; 1000]);
-        recorder.finish();
-        let mut data = Vec::new();
-        for _ in 0..200 {
-            data = std::fs::read(&path).unwrap();
-            if data.len() == 3 * 12 + 1005 {
-                break;
-            }
-            std::thread::sleep(Duration::from_millis(10));
+        // More than the writer's buffer, so that part of it is still queued at the end.
+        for i in 0..16 {
+            recorder.record(&[i; 1 << 20]);
         }
+        recorder.finish();
         // Read back with the decoder crate's reader, which the replay uses.
+        let data = std::fs::read(&path).unwrap();
         let transfers: Vec<_> = displaylink::replay::transfers(&data).collect();
-        assert_eq!(transfers.len(), 3);
+        assert_eq!(transfers.len(), 18);
         assert_eq!(transfers[0].data, b"hello");
         assert_eq!(transfers[1].data.len(), 0);
-        assert_eq!(transfers[2].data.len(), 1000);
-        assert!(transfers[0].ticks <= transfers[2].ticks);
+        assert_eq!(transfers[17].data, [15; 1 << 20]);
+        assert!(transfers[0].ticks <= transfers[17].ticks);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_disk_that_takes_nothing_does_not_hold_the_exit() {
+        let dir = temp_dir("stuck");
+        let path = dir.join("fifo");
+        let name = std::ffi::CString::new(path.to_str().unwrap()).unwrap();
+        // SAFETY: a valid path.
+        assert_eq!(unsafe { libc::mkfifo(name.as_ptr(), 0o600) }, 0);
+        // Nobody reads the pipe, which holds much less than this.
+        let reader = File::options().read(true).write(true).open(&path).unwrap();
+        let recorder = Recorder::start(&path, None).unwrap();
+        recorder.record(&[1; 2 << 20]);
+        assert!(!recorder.finish_within(Duration::from_millis(20)));
+        // The pipe breaks: a disk error ends the writer and the wait.
+        drop(reader);
+        assert!(recorder.finish_within(Duration::from_secs(10)));
         std::fs::remove_dir_all(dir).unwrap();
     }
 }

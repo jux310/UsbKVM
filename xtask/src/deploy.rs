@@ -17,9 +17,9 @@
 //!   without a restart: refused unless the running daemon serves that directory and was
 //!   built against the same API types (`cargo xtask api-hash` against `usbkvm --version`).
 //!
-//! A binary deploy also uploads target/web and leaves it as www.next: the service switches it
-//! in when it starts, so the web UI always matches the daemon. A rollback brings back the
-//! web UI the previous build ran with.
+//! After a binary deploy the daemon serves the web UI it embeds: the deploy leaves www.next
+//! pointing at an empty release, which the service switches in when it starts, so the web UI
+//! always matches the daemon. A rollback brings back the web UI the previous build ran with.
 //!
 //! The checks use the agent API; with a password set (web UI Settings) set USBKVM_PASSWORD.
 //! HOST defaults to `$PI_HOSTNAME.local` (`usbkvm.local`); the ssh user is USBKVM_SSH_USER, else
@@ -52,7 +52,9 @@ const WEB_ROOT: &str = "/usr/share/usbkvm";
 /// Where the uploads wait for the install, in the ssh user's home (`stage` in
 /// REMOTE_INSTALL).
 const STAGE: &str = ".usbkvm-deploy";
-const UNITS: [&str; 5] = ["usbkvm.service", "usbkvm-recover.service", "usbkvm-recover.timer", "usbkvm-cpufreq.service", "usbkvm-watchdog.conf"];
+/// The files of `systemd/` that `prepare-sd` and every binary deploy install.
+pub const UNITS: [&str; 6] =
+    ["usbkvm.service", "usbkvm-recover.service", "usbkvm-recover.timer", "usbkvm-cpufreq.service", "usbkvm-watchdog.conf", "usbkvm-sysctl.conf"];
 
 /// The Pi side's `api URL [curl options]`: calls the daemon on localhost with the password
 /// in curl's config on stdin, also off the command line. It follows the daemon's redirect to
@@ -65,6 +67,10 @@ const API_FUNCTION: &str = r#"api() {
 		curl -K - -s -k --location-trusted --max-time 5 "$@" "http://localhost$u"
 }
 "#;
+
+/// `--web`: the version and command line of the service's daemon (a `usbkvm --replay` may run
+/// next to it).
+const REMOTE_RUNNING: &str = r#"p=$(systemctl show -P MainPID usbkvm) && [ "$p" -gt 0 ] && sudo /proc/$p/exe --version && tr "\0" " " < /proc/$p/cmdline"#;
 
 /// `--web`: switches www to the uploaded release, if the API answers. Arguments: web root,
 /// release.
@@ -96,14 +102,13 @@ fi
 "#;
 
 /// A binary deploy (or rollback) on the Pi. Arguments: rollback, saved path, restart, web
-/// root, release, force (1: restart without waiting for the re-plug gate).
+/// root, force (1: restart without waiting for the re-plug gate).
 const REMOTE_INSTALL: &str = r#"set -eu
 rollback=$1
 saved=$2
 restart=$3
 web_root=$4
-release=$5
-force=$6
+force=$5
 # What this deploy uploaded (STAGE, in the ssh user's home, mode 700: not a /tmp path
 # other users can write to first).
 stage=$HOME/.usbkvm-deploy
@@ -111,7 +116,6 @@ stage=$HOME/.usbkvm-deploy
 # restart is a USB re-plug). A daemon that does not answer at all is fine here.
 if [ "$restart" = 1 ] && [ "$(api /kvm/info -o /dev/null -w '%{http_code}' || true)" = 401 ]; then
 	rm -rf "$stage"
-	[ -z "$release" ] || sudo rm -rf "$web_root/web/$release"
 	echo "the API asks for a password: export USBKVM_PASSWORD (nothing installed)" >&2
 	exit 2
 fi
@@ -129,6 +133,7 @@ if [ "$rollback" = 0 ]; then
 		echo "$test_output" >&2
 		exit 1
 	fi
+	release=
 else
 	# The repository's unit may pass options the older build rejects: only its own unit.
 	[ -f "$saved.service" ] || {
@@ -180,22 +185,26 @@ if [ "$rollback" = 0 ] && [ -n "$current_unit" ] && sudo test -x "$current" && !
 	[ -z "$cur" ] || echo "$cur" | sudo tee "$saved.www" > /dev/null
 	echo "saved the running build ($(sudo stat -L -c %s "$current") bytes) as $saved"
 fi
-# The web UI that goes with this build, switched in by the service when it starts.
-if [ -n "$release" ] && [ -d "$web_root/web/$release" ]; then
-	sudo ln -sfn "web/$release" "$web_root/www.tmp"
-	sudo mv -T "$web_root/www.tmp" "$web_root/www.next"
-fi
+# The web UI that goes with this build, switched in by the service when it starts: the one
+# published with --web that a rolled-back build served, else the one the build embeds (an
+# empty release: the daemon serves its own copy of what is not there).
+[ -n "$release" ] && [ -d "$web_root/web/$release" ] || release=embedded
+sudo mkdir -p "$web_root/web/$release"
+sudo ln -sfn "web/$release" "$web_root/www.tmp"
+sudo mv -T "$web_root/www.tmp" "$web_root/www.next"
 # Releases nothing points to any more.
-if [ -d "$web_root/web" ]; then
-	keep=" $(readlink "$web_root/www" 2>/dev/null || true) $(readlink "$web_root/www.next" 2>/dev/null || true) $(cat "$saved.www" 2>/dev/null || true) "
-	for d in "$web_root"/web/*; do
-		case "$keep" in *" web/${d##*/} "*) ;; *) sudo rm -rf "$d" ;; esac
-	done
-fi
+keep=" $(readlink "$web_root/www" 2>/dev/null || true) web/$release $(cat "$saved.www" 2>/dev/null || true) "
+for d in "$web_root"/web/*; do
+	case "$keep" in *" web/${d##*/} "*) ;; *) sudo rm -rf "$d" ;; esac
+done
 sudo install -m755 "$stage"/usbkvm /usr/bin/usbkvm.new
 sudo mv /usr/bin/usbkvm.new /usr/bin/usbkvm
 sudo install -m644 "$stage"/usbkvm.service "$stage"/usbkvm-recover.service "$stage"/usbkvm-recover.timer "$stage"/usbkvm-cpufreq.service /etc/systemd/system/
 sudo install -D -m644 "$stage"/usbkvm-watchdog.conf /etc/systemd/system.conf.d/usbkvm-watchdog.conf
+sudo install -D -m644 "$stage"/usbkvm-sysctl.conf /etc/sysctl.d/99-usbkvm.conf
+# Its name before, which Raspberry Pi OS's 98-rpi.conf overrode.
+sudo rm -f /etc/sysctl.d/90-usbkvm.conf
+sudo sysctl -q -p /etc/sysctl.d/99-usbkvm.conf || true
 # This machine's extra daemon options (USBKVM_ARGS; on a rollback, the ones saved with that
 # build), or none.
 if [ -f "$stage"/local.conf ]; then
@@ -219,11 +228,22 @@ if [ "$restart" = 0 ]; then
 	echo "installed; it starts with the next service start (restart the host: usbkvm-recover reboots the Pi)"
 	exit 0
 fi
+# Whether process $1 runs the build installed now.
+runs_installed() {
+	[ "${1:-0}" -gt 0 ] && [ "$(sudo readlink /proc/"$1"/exe)" = /usr/bin/usbkvm ] && sudo cmp -s /proc/"$1"/exe /usr/bin/usbkvm
+}
 # A restart of the service is a re-plug: once 5 minutes have passed since the last one
 # (FORCE=1 does not wait), also when the service was not running. The last re-plug: the
 # marker (this tool's restarts, the daemon's own recovery) or the Pi's boot, read now.
 restart_service() {
 	while :; do
+		# A crash while this waited already started the installed build, a re-plug by itself.
+		now=$(systemctl show -P MainPID usbkvm)
+		if [ "$now" != "${pid:-0}" ] && runs_installed "$now"; then
+			sudo touch /run/usbkvm-deployed
+			echo "the service started the installed build by itself; not restarting it again" >&2
+			return 0
+		fi
 		# Decided and done under the lock the daemon's own recovery re-plug takes, so the two
 		# never re-plug one right after the other.
 		replug_wait=$(sudo flock /run/usbkvm-replug.lock sh -c '
@@ -243,10 +263,6 @@ restart_service() {
 		echo "waiting $replug_wait s: the device was re-plugged less than 5 minutes ago" >&2
 		sleep "$replug_wait"
 	done
-}
-# Whether process $1 runs the build installed now.
-runs_installed() {
-	[ "${1:-0}" -gt 0 ] && [ "$(sudo readlink /proc/"$1"/exe)" = /usr/bin/usbkvm ] && sudo cmp -s /proc/"$1"/exe /usr/bin/usbkvm
 }
 if [ "${pid:-0}" -gt 0 ]; then
 	# `usbkvm --reload` (the unit's ExecReload) restarts in place when the running build and
@@ -273,6 +289,10 @@ if [ "${pid:-0}" -gt 0 ]; then
 else
 	restart_service
 fi
+# A start of the service attaches the device again, but a build from before this mark of a
+# disconnect from the web UI does not remove it, and usbkvm-recover then ignores a wedged
+# controller. One newer than the start is true: a restart in place keeps USB disconnected.
+[ /run/usbkvm.detached -nt /run/usbkvm.invocation ] || sudo rm -f /run/usbkvm.detached
 # Whatever happened above, the service must now run the installed build.
 running=$(systemctl show -P MainPID usbkvm)
 if ! runs_installed "$running"; then
@@ -291,6 +311,17 @@ done
 echo "the host did not take the display within 60 s; not touching the USB again" >&2
 exit 2
 "#;
+
+/// The arguments of REMOTE_INSTALL.
+fn install_args(rollback: bool, restart: bool, force: bool) -> String {
+    format!("{} {SAVED} {} {WEB_ROOT} {}", rollback as u8, restart as u8, force as u8)
+}
+
+/// What the Pi's `sh` reads for `script`: a first line that sets $password, quoted for sh,
+/// then `api` and the script.
+fn remote_input(script: &str, password: &str) -> String {
+    format!("password='{}'\n{API_FUNCTION}{script}", password.replace('\'', "'\\''"))
+}
 
 struct Target {
     destination: String,
@@ -323,9 +354,7 @@ impl Target {
     /// with its status when it fails.
     fn script(&self, script: &str, args: &str) -> Res<()> {
         let mut child = self.ssh().arg(format!("sh -s {args}")).stdin(Stdio::piped()).spawn().map_err(|e| format!("ssh: {e}"))?;
-        // A first line that sets $password, quoted for sh.
-        let input = format!("password='{}'\n{API_FUNCTION}{script}", self.password.replace('\'', "'\\''"));
-        child.stdin.take().expect("stdin").write_all(input.as_bytes()).map_err(|e| format!("ssh: {e}"))?;
+        child.stdin.take().expect("stdin").write_all(remote_input(script, &self.password).as_bytes()).map_err(|e| format!("ssh: {e}"))?;
         let status = child.wait().map_err(|e| format!("ssh: {e}"))?;
         if !status.success() {
             std::process::exit(status.code().unwrap_or(1));
@@ -409,8 +438,7 @@ pub fn run(args: &[String]) -> Res<()> {
     let target = Target { destination, password: std::env::var("USBKVM_PASSWORD").unwrap_or_default() };
 
     if web_only {
-        let running =
-            target.output(r#"p=$(pidof usbkvm) && sudo /proc/$p/exe --version && tr "\0" " " < /proc/$p/cmdline"#)?.ok_or("usbkvm is not running on the Pi")?;
+        let running = target.output(REMOTE_RUNNING)?.ok_or("usbkvm is not running on the Pi")?;
         if !running.contains(&format!("--web-dir {WEB_ROOT}/www")) {
             return Err(format!("The running daemon serves its embedded web UI; it reads {WEB_ROOT}/www from its next start (deploy the binary)."));
         }
@@ -462,11 +490,10 @@ pub fn run(args: &[String]) -> Res<()> {
     if !target.succeeds(&format!("rm -rf {STAGE} && mkdir -m 700 {STAGE}"))? {
         return Err(format!("could not create ~/{STAGE} on the Pi"));
     }
-    let release = if let Some(binary) = binary {
+    if let Some(binary) = binary {
         // The binary goes to STAGE/usbkvm whatever its name (USBKVM_BIN).
         target.copy(&[binary], &format!("{STAGE}/usbkvm"))?;
         target.copy(&units, &format!("{STAGE}/"))?;
-        target.upload_web(&root)?
     } else {
         target.copy(&units, &format!("{STAGE}/"))?;
         if !target.succeeds(&format!("test -x {SAVED}"))? {
@@ -475,7 +502,147 @@ pub fn run(args: &[String]) -> Res<()> {
         if !target.succeeds(&format!("cp {SAVED} {STAGE}/usbkvm"))? {
             return Err("copying the saved build failed".into());
         }
-        String::new()
-    };
-    target.script(REMOTE_INSTALL, &format!("{} {SAVED} {} {WEB_ROOT} '{release}' {}", rollback as u8, restart as u8, force as u8))
+    }
+    target.script(REMOTE_INSTALL, &install_args(rollback, restart, force))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// With every character that sh or curl's configuration could take as its own.
+    const PASSWORD: &str = r#"it's $1 "x" \"#;
+
+    /// Runs `steps` in a new container that stands in for the Pi (`deploy/fake_pi.sh`).
+    fn on_the_pi(steps: &str) {
+        let file = |name: &str, content: &str| format!("cat > {name} <<'END OF {name}'\n{content}END OF {name}\n");
+        let script = format!(
+            "UNITS='{}'\n{}{}{}\n{steps}",
+            UNITS.join(" "),
+            include_str!("deploy/fake_pi.sh"),
+            file("/install.sh", &remote_input(REMOTE_INSTALL, PASSWORD)),
+            file("/web.sh", &remote_input(REMOTE_WEB, PASSWORD)),
+        );
+        let output = Command::new("docker").args(["run", "--rm", "--network", "none", "rust:1-bookworm", "sh", "-c", &script]).output().expect("docker");
+        assert!(output.status.success(), "{}{}", String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr));
+    }
+
+    fn deploy(restart: bool, force: bool) -> String {
+        format!("stage /fake/new\nsh -s {} < /install.sh", install_args(false, restart, force))
+    }
+
+    fn rollback() -> String {
+        format!("stage $saved\nsh -s {} < /install.sh", install_args(true, true, true))
+    }
+
+    fn publish(release: &str) -> String {
+        format!("upload_web {release} {release}\nsh -s {WEB_ROOT} {release} < /web.sh")
+    }
+
+    #[test]
+    #[ignore = "needs Docker"]
+    fn first_deploy_and_its_rollback() {
+        on_the_pi(&format!(
+            r#"{}
+            expect "build new, unit new, web UI embedded, starts 2"
+            grep -F 'user = "x:it'"'"'s $1 \"x\" \\"' /fake/curl-config
+            touch /run/usbkvm.detached
+            {}
+            expect "build old, unit old, web UI embedded, starts 3"
+            test ! -e /run/usbkvm.detached"#,
+            deploy(true, true),
+            rollback()
+        ));
+    }
+
+    #[test]
+    #[ignore = "needs Docker"]
+    fn restart_in_place() {
+        on_the_pi(&format!(
+            r#"{}
+            touch /fake/in-place
+            touch -d "1 hour ago" /run/usbkvm.invocation
+            touch /run/usbkvm.detached
+            {}
+            expect "build new, unit new, web UI embedded, starts 1"
+            test -e /run/usbkvm.detached"#,
+            publish("published"),
+            deploy(true, false)
+        ));
+    }
+
+    #[test]
+    #[ignore = "needs Docker"]
+    fn rollback_brings_back_the_published_web_ui() {
+        on_the_pi(&format!(
+            r#"{}
+            expect "build old, unit old, web UI published, starts 1"
+            {}
+            expect "build new, unit new, web UI embedded, starts 2"
+            {}
+            expect "build old, unit old, web UI published, starts 3""#,
+            publish("published"),
+            deploy(true, true),
+            rollback()
+        ));
+    }
+
+    #[test]
+    #[ignore = "needs Docker"]
+    fn rollback_of_a_pending_deploy() {
+        on_the_pi(&format!(
+            r#"{}
+            {}
+            expect "build old, unit new, web UI published, starts 1"
+            {}
+            expect "build old, unit old, web UI published, starts 2""#,
+            publish("published"),
+            deploy(false, false),
+            rollback()
+        ));
+    }
+
+    #[test]
+    #[ignore = "needs Docker"]
+    fn a_restart_waits_for_the_gate() {
+        on_the_pi(&format!(
+            r#"touch /run/usbkvm-deployed
+            echo 'cp /fake/starts /fake/starts-while-waiting
+                touch -d "5 minutes ago" /run/usbkvm-deployed' > /fake/while-waiting
+            {}
+            test "$(wc -l < /fake/starts-while-waiting)" = 1
+            expect "build new, unit new, web UI embedded, starts 2""#,
+            deploy(true, false)
+        ));
+    }
+
+    #[test]
+    #[ignore = "needs Docker"]
+    fn a_crash_while_waiting_is_the_only_restart() {
+        on_the_pi(&format!(
+            r#"touch /run/usbkvm-deployed /run/usbkvm.detached
+            echo 'kill "$(cat /fake/pid)"
+                systemctl start usbkvm
+                touch -d "5 minutes ago" /run/usbkvm-deployed' > /fake/while-waiting
+            {}
+            expect "build new, unit new, web UI embedded, starts 2"
+            test "$(stat -c %Y /run/usbkvm-deployed)" -gt "$(date -d '1 minute ago' +%s)"
+            test ! -e /run/usbkvm.detached"#,
+            deploy(true, false)
+        ));
+    }
+
+    #[test]
+    #[ignore = "needs Docker"]
+    fn web_deploy_next_to_a_replay() {
+        on_the_pi(&format!(
+            r#"/usr/bin/usbkvm --replay recording &
+            until [ "$(pidof usbkvm | wc -w)" = 2 ]; do /usr/bin/sleep 0.01; done
+            running=$(sh -c '{REMOTE_RUNNING}')
+            [ "$running" = "$(printf 'old\n/usr/bin/usbkvm --attach --web-dir {WEB_ROOT}/www ')" ]
+            {}
+            expect "build old, unit old, web UI published, starts 1""#,
+            publish("published")
+        ));
+    }
 }

@@ -2,12 +2,13 @@
 //! those settings). Values are whatever JSON the controls stored, so they are checked on read.
 
 use std::cell::RefCell;
+use std::ops::RangeInclusive;
 use std::rc::Rc;
 
 use serde_json::{Map, Value};
 use web_sys::{Event, HtmlButtonElement, HtmlElement, HtmlInputElement, HtmlSelectElement};
 
-use crate::dom::{Opts, js_num, on, toggle_class, window};
+use crate::dom::{Opts, on, toggle_class, window};
 
 const STORAGE_KEY: &str = "settings";
 
@@ -108,72 +109,31 @@ pub fn link_checkbox(key: &'static str, checkbox: &HtmlInputElement, on_change: 
     }
 }
 
-/// A value typed in a number input.
-#[derive(Clone, Debug, PartialEq)]
-pub enum InputValue {
-    Number(f64),
-    Text(String),
+/// The whole number within `range` nearest to one typed or saved: a number field's `min`,
+/// `max` and `step` do not limit what is typed, and the server refuses others.
+fn nearest(n: f64, range: &RangeInclusive<u8>) -> Option<u8> {
+    (!n.is_nan()).then(|| n.round().clamp(f64::from(*range.start()), f64::from(*range.end())) as u8)
 }
 
-impl InputValue {
-    pub fn as_number(&self) -> f64 {
-        match self {
-            Self::Number(n) => *n,
-            Self::Text(s) => s.trim().parse().unwrap_or(f64::NAN),
-        }
-    }
-
-    fn to_json(&self) -> Value {
-        match self {
-            Self::Number(n) => number(*n),
-            Self::Text(s) => Value::String(s.clone()),
-        }
-    }
-
-    fn to_text(&self) -> String {
-        match self {
-            Self::Number(n) => js_num(*n),
-            Self::Text(s) => s.clone(),
-        }
-    }
-}
-
-/// Saves the input when it changes; `on_change(value, done)` also runs while typing
-/// (`done` false). A saved value is applied at once.
-pub fn link_input(key: &'static str, input: &HtmlInputElement, on_change: impl Fn(&InputValue, bool) + 'static) {
-    let on_change = Rc::new(on_change);
-    let convert = |input: &HtmlInputElement| -> Option<InputValue> {
-        let value = input.value();
-        if value.is_empty() {
-            None
-        } else if input.type_() == "number" {
-            Some(InputValue::Number(value.trim().parse().unwrap_or(f64::NAN)))
-        } else {
-            Some(InputValue::Text(value))
-        }
+/// Saves the number field, corrected to a whole number within `range`; a saved value is
+/// applied (and `on_change` called) at once.
+pub fn link_number(key: &'static str, input: &HtmlInputElement, range: RangeInclusive<u8>, on_change: impl Fn(u8) + 'static) {
+    let field = input.clone();
+    let apply = move |n: f64| {
+        let n = nearest(n, &range)?;
+        field.set_value(&n.to_string());
+        on_change(n);
+        Some(n)
     };
-    for (event, done) in [("input", false), ("change", true)] {
-        let (input_el, on_change) = (input.clone(), on_change.clone());
-        on(input, event, Opts::default(), move |_: Event| {
-            if let Some(value) = convert(&input_el) {
-                on_change(&value, done);
-                if done {
-                    set(key, value.to_json());
-                }
-            }
-        });
+    if let Some(n) = get_num(key) {
+        apply(n);
     }
-    let saved = match (get(key), input.type_() == "number") {
-        (Some(Value::Number(n)), true) => n.as_f64().map(InputValue::Number),
-        (Some(Value::String(s)), false) => Some(InputValue::Text(s)),
-        _ => None,
-    };
-    if let Some(value) = saved
-        && value.to_text() != input.value()
-    {
-        input.set_value(&value.to_text());
-        on_change(&value, true);
-    }
+    let field = input.clone();
+    on(input, "change", Opts::default(), move |_: Event| {
+        if let Some(n) = field.value().parse().ok().and_then(&apply) {
+            set(key, n.into());
+        }
+    });
 }
 
 /// Saves the selection; a saved value is applied (and `on_change` called) at once.
@@ -194,7 +154,7 @@ pub fn link_select(key: &'static str, select: &HtmlSelectElement, on_change: imp
             .filter_map(|i| options.item(i))
             .filter_map(|o| wasm_bindgen::JsCast::dyn_into::<web_sys::HtmlOptionElement>(o).ok())
             .any(|o| o.value() == value);
-        if value != select.value() && offered {
+        if offered {
             select.set_value(&value);
             on_change(value);
         }
@@ -217,5 +177,17 @@ pub fn link_visibility_toggle(
     });
     if let Some(visible) = get_bool(key) {
         toggle_class(target, class_name, !visible);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn numbers_are_corrected_to_the_range() {
+        assert_eq!([500.0, 100.0, 50.6, 0.4, -3.0].map(|n| nearest(n, &(1..=100))), [100, 100, 51, 1, 1].map(Some));
+        assert_eq!(nearest(f64::INFINITY, &(1..=100)), Some(100));
+        assert_eq!(nearest(f64::NAN, &(1..=100)), None);
     }
 }

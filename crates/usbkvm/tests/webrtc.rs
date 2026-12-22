@@ -97,9 +97,9 @@ async fn webrtc_stream_delivers_access_units() {
         };
         // Once the session subscribed (after it connected), a keyframe, then a delta frame.
         if !sent_key {
-            sent_key = s.video.send_h264(64, 48, true, &key) > 0;
+            sent_key = s.video.send_h264(&key) > 0;
         } else if received.len() == 1 {
-            s.video.send_h264(64, 48, false, &delta);
+            s.video.send_h264(&delta);
         }
         let wait = timeout.saturating_duration_since(Instant::now()).min(Duration::from_millis(20));
         let input = match tokio::time::timeout(wait, socket.recv_from(&mut buf)).await {

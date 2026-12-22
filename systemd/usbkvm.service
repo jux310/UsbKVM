@@ -17,10 +17,10 @@ ExecStart=/usr/bin/usbkvm --attach -l [::]:80 -l [::]:443,tls --https-redirect -
 # /var/lib/usbkvm keeps the TLS certificate and the web UI's password (none until one is set
 # from the web UI).
 StateDirectory=usbkvm
-# The web UI comes from /usr/share/usbkvm/www (cargo xtask deploy): a binary deploy leaves its
-# web UI as www.next, switched in here so the UI always matches the daemon that starts;
-# `cargo xtask deploy --web` switches www directly, without a restart. Without www the
-# embedded copy is served.
+# The web UI in /usr/share/usbkvm/www comes before the embedded copy: `cargo xtask deploy --web`
+# publishes one there without a restart. A binary deploy leaves an empty www.next (after a
+# rollback, the one the previous build served), switched in here so the UI always matches the
+# daemon that starts.
 ExecStartPre=-/bin/sh -c 'd=/usr/share/usbkvm; [ -L $$d/www.next ] && mv -T $$d/www.next $$d/www || true'
 # How this start runs the daemon: the files of the unit and its drop-ins (`usbkvm --reload`
 # restarts in place only when the next start would run it the same way), the unit alone and

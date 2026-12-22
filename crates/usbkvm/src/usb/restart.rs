@@ -1,9 +1,9 @@
 //! Restart in place (`systemctl reload usbkvm`, SIGUSR2): the daemon runs its binary again
 //! (the new build, after a deploy) in the same process with `execve`, and hands it the open
-//! FunctionFS files, the DisplayLink state and the HID reports the host holds. The function
-//! stays bound, so the host never sees the device unplugged: a stop and start of the service
-//! is a re-plug, which makes Windows rearrange its displays and, done in quick succession,
-//! hung its DisplayLink driver.
+//! FunctionFS files, the DisplayLink state, the HID reports the host holds, the keyboard LEDs
+//! it set and whether agents are paused. The function stays bound, so the host never sees the
+//! device unplugged: a stop and start of the service is a re-plug, which makes Windows
+//! rearrange its displays and, done in quick succession, hung its DisplayLink driver.
 //!
 //! Nothing the host sends is lost while it sends: the exec happens with no bulk read queued or
 //! unread. The receive loop, after a transfer that ended on a frame sync (the host pauses
@@ -23,13 +23,14 @@
 //!    re-plugs the USB device so the host redraws everything (what every restart did
 //!    before), unless the device was re-plugged less than 5 minutes ago. A whole small
 //!    update cannot be noticed: its area stays as it was until the host draws there again;
-//! 2. freezes the HID controller (no report until the exec; none may be half sent);
+//! 2. freezes the HID controller (no report until the exec; none may be half sent, and an
+//!    agent must have released what it holds);
 //! 3. takes the ep0 lock (no control request half answered) and [`HANDOVER`] (no signal is
 //!    taken from now on: one sent meanwhile stays pending for the next process), checks that
 //!    the daemon is not stopping, and reads the FunctionFS state;
-//! 4. writes [`FORMAT`], the held HID reports, the part of a command the decoder carries
-//!    (the next process decodes it first) and `Device::save_state` (about 16 MiB) to a
-//!    memfd;
+//! 4. writes [`FORMAT`], the held HID reports, the LEDs and the pause, the part of a command
+//!    the decoder carries (the next process decodes it first) and `Device::save_state`
+//!    (about 16 MiB) to a memfd;
 //! 5. takes [`crate::SPAWN_LOCK`] for writing (no child process may inherit the files),
 //!    clears close-on-exec on the memfd, ep0 and ep1 and execs with [`ENV`] naming them.
 //!    The signals stay blocked through it (every thread blocks them, see `crate::signals`).
@@ -51,10 +52,10 @@ use std::time::{Duration, Instant};
 use usbg::aio::{BulkReader, DL_QUEUED_READS};
 use usbg::ffs::FfsState;
 
-use super::UsbState;
-use crate::app::Hooks;
+use super::{UsbState, host_gone};
+use crate::app::{App, Hooks, KEPT_LEN};
 use crate::backend::StopToken;
-use crate::hid::{HELD_LEN, HidController};
+use crate::hid::HELD_LEN;
 use crate::logger;
 use crate::pipeline::{Decoder, Pipeline};
 
@@ -64,7 +65,7 @@ pub const ENV: &str = "USBKVM_RESUME";
 
 /// Version of the handover ([`ENV`], the memfd layout, `Device::save_state`): a build takes
 /// over only from one of the same version, which `usbkvm --self-test` prints for the deploy.
-pub const FORMAT: u32 = 4;
+pub const FORMAT: u32 = 5;
 
 /// `taken over <pid>` once a restarted process has restored everything, or `skipped: <why>`.
 pub const STATUS: &str = "/run/usbkvm.restart";
@@ -218,10 +219,10 @@ fn parse(value: &str) -> io::Result<Resume> {
 }
 
 impl Resume {
-    /// Reads the HID reports into `hid` and the device state into `pipeline` (before its
+    /// Reads the input state into `app` and the device state into `pipeline` (before its
     /// decoder is created, and before the server takes requests). Returns the part of a
     /// command the previous decoder carried, for the new one before any transfer.
-    pub fn restore(&mut self, pipeline: &Pipeline, hid: &HidController) -> io::Result<Vec<u8>> {
+    pub fn restore(&mut self, pipeline: &Pipeline, app: &App) -> io::Result<Vec<u8>> {
         let invalid = |what: &str| io::Error::new(io::ErrorKind::InvalidData, format!("handover: {what}"));
         let mut input = io::BufReader::with_capacity(1 << 20, &mut self.state);
         let mut format = [0u8; 4];
@@ -231,6 +232,8 @@ impl Resume {
         }
         let mut held = [0u8; HELD_LEN];
         input.read_exact(&mut held)?;
+        let mut kept = [0u8; KEPT_LEN];
+        input.read_exact(&mut kept)?;
         let mut carry_len = [0u8; 4];
         input.read_exact(&mut carry_len)?;
         let carry_len = u32::from_le_bytes(carry_len) as usize;
@@ -244,11 +247,24 @@ impl Resume {
         if input.read(&mut rest)? != 0 {
             return Err(invalid("trailing bytes"));
         }
-        if !hid.thaw(&held) {
+        if !app.hid.thaw(&held) {
             return Err(invalid("a HID batch ran before the reports were restored"));
         }
+        app.thaw(kept);
         Ok(carry)
     }
+}
+
+/// Writes what [`Resume::restore`] reads.
+fn write_handover(state: &File, held: &[u8; HELD_LEN], kept: [u8; KEPT_LEN], carry: &[u8], device: &displaylink::Device) -> io::Result<()> {
+    let mut out = BufWriter::with_capacity(1 << 20, state);
+    out.write_all(&FORMAT.to_le_bytes())?;
+    out.write_all(held)?;
+    out.write_all(&kept)?;
+    out.write_all(&(carry.len() as u32).to_le_bytes())?;
+    out.write_all(carry)?;
+    device.save_state(&mut out)?;
+    out.flush()
 }
 
 /// The receive loop's side.
@@ -257,7 +273,8 @@ pub struct Restarter {
     since: Option<Instant>,
     /// What the last attempt waited for, for the message when the wait runs out.
     waiting_for: &'static str,
-    /// The last transfer handed to the decoder ended on a frame sync (true before the first).
+    /// The last transfer of the host's session handed to the decoder ended on a frame sync
+    /// (true before the first).
     ended_with_sync: bool,
     /// The receive loop's: no restart once the daemon is stopping.
     stop: StopToken,
@@ -288,7 +305,7 @@ impl Restarter {
             return;
         }
         logger::error("Restarted in place, but the first transfer did not decode (the exec cut one)");
-        let udc = usb.udc.clone();
+        let (udc, detached) = (usb.udc.clone(), usb.detached.clone());
         REPLUG_PENDING.store(true, Ordering::SeqCst);
         let replug = std::thread::Builder::new().name("Re-plug".into()).spawn(move || {
             // A restart in place waits for the whole re-plug: the next process would not
@@ -301,6 +318,10 @@ impl Restarter {
                         "The device was re-plugged {} s ago, so it is not re-plugged again: the screen may show old parts until the host draws there",
                         ago.as_secs()
                     ));
+                    return Ok(());
+                }
+                if detached.exists() {
+                    logger::error("USB was disconnected meanwhile: the host redraws the screen when it is connected again");
                     return Ok(());
                 }
                 logger::error("Re-plugging the USB device so the host redraws the screen");
@@ -335,6 +356,13 @@ impl Restarter {
         self.transfer(data);
         decoder.submit(data, &pipeline.counters);
         self.transferred(data, decoder, pipeline, usb);
+    }
+
+    /// The host went away: it will complete neither the command nor the frame it left
+    /// unfinished, and the next bytes are the first of a new session.
+    pub fn host_gone(&mut self, decoder: &mut Decoder) {
+        decoder.discard_carry();
+        self.ended_with_sync = true;
     }
 
     /// Records a transfer the receive loop hands to the decoder.
@@ -399,10 +427,16 @@ impl Restarter {
         }
         decoder.flush();
         let carry = decoder.carry();
-        let Some((_frozen, held)) = hooks.app().hid.freeze() else {
+        let Some((frozen, held)) = hooks.app().hid.freeze() else {
             self.waiting_for = "a keyboard or mouse batch to end";
             return Ok(());
         };
+        // Between the steps of an agent's batch, or before the release after one whose client
+        // left: the next process would not know that the agent has to release it.
+        if frozen.holds_input() && hooks.app().agent_lock.try_lock().is_err() {
+            self.waiting_for = "an agent to release the keys and buttons it holds";
+            return Ok(());
+        }
         let _replugging = lock(&REPLUG);
         if REPLUG_PENDING.load(Ordering::SeqCst) {
             self.waiting_for = "a re-plug of the USB device to end";
@@ -415,16 +449,9 @@ impl Restarter {
         }
         // Under the lock, no event can change it any more before the exec.
         let ffs = usb.ffs_state();
+        let (_agents, kept) = hooks.app().freeze();
         let state = memfd()?;
-        {
-            let mut out = BufWriter::with_capacity(1 << 20, &state);
-            out.write_all(&FORMAT.to_le_bytes())?;
-            out.write_all(&held)?;
-            out.write_all(&(carry.len() as u32).to_le_bytes())?;
-            out.write_all(&carry)?;
-            pipeline.shared.lock().save_state(&mut out)?;
-            out.flush()?;
-        }
+        write_handover(&state, &held, kept, &carry, &pipeline.shared.lock())?;
         let _spawning = crate::SPAWN_LOCK.write().unwrap_or_else(|e| e.into_inner());
         // A first transfer still to be checked passes the check on to the next process.
         let exec = Exec::prepare(&state, self.ep0, reader.as_raw_fd(), ffs, self.silent || self.check_first_transfer)?;
@@ -459,12 +486,15 @@ impl Restarter {
             if since.elapsed() >= WAIT {
                 return false;
             }
-            // A failed read (the host disabled the function) is not queued again at this
-            // target.
-            if let Ok(Some(transfer)) = reader.next(Some(Duration::from_millis(100))) {
-                let data = transfer.data().to_vec();
-                self.take(&data, decoder, pipeline, hooks, usb);
-                last_transfer = Instant::now();
+            match reader.next(Some(Duration::from_millis(100))) {
+                Ok(Some(transfer)) => {
+                    let data = transfer.data().to_vec();
+                    self.take(&data, decoder, pipeline, hooks, usb);
+                    last_transfer = Instant::now();
+                }
+                // Not queued again at this target.
+                Err(e) if host_gone(&e) => self.host_gone(decoder),
+                _ => {}
             }
             if last_transfer.elapsed() >= SILENCE && self.ended_with_sync {
                 decoder.flush();
@@ -567,4 +597,207 @@ fn set_inherited(fd: RawFd, inherit: bool) -> io::Result<()> {
 
 fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::os::fd::IntoRawFd;
+    use std::sync::Arc;
+
+    use super::*;
+    use crate::fake::{FakeHid, FakeScreen, FakeStats, FakeUsb, FakeVideo};
+
+    /// A daemon as `start` finds it: nothing received, no key held.
+    fn daemon() -> (Arc<Pipeline>, Hooks) {
+        let options = crate::parse_options(&["-l", "127.0.0.1:0", "--decode-workers", "0"]).unwrap();
+        let screen = Arc::new(FakeScreen::new(64, 48));
+        let stats = Arc::new(FakeStats::default());
+        let parts = crate::app::Parts {
+            video: Arc::new(FakeVideo::new(screen.clone(), stats.clone())),
+            hid: Arc::new(FakeHid::with_screen(screen.clone())),
+            usb: Arc::new(FakeUsb::configured()),
+            screen,
+            stats,
+        };
+        (Pipeline::new(&options), Hooks::new(App::new(crate::app::Config::default(), parts), None))
+    }
+
+    fn closed_on_exec(fd: RawFd) -> bool {
+        // SAFETY: fcntl on a descriptor number.
+        unsafe { libc::fcntl(fd, libc::F_GETFD) & libc::FD_CLOEXEC != 0 }
+    }
+
+    /// Hands `state` over as an exec does, with two other files as ep0 and ep1.
+    fn hand_over(state: File) -> Resume {
+        let (ep0, ep1) = (File::open("/dev/null").unwrap(), File::open("/dev/zero").unwrap());
+        let ffs = FfsState { bound: true, enabled: true, suspended: false };
+        let exec = Exec::prepare(&state, ep0.as_raw_fd(), ep1.as_raw_fd(), ffs, true).unwrap();
+        let env = exec._env.last().unwrap().to_str().unwrap().to_owned();
+        // The next process owns the files now, and this one never gets to close them.
+        std::mem::forget(exec);
+        let fds = [state.into_raw_fd(), ep0.into_raw_fd(), ep1.into_raw_fd()];
+        assert!(!fds.iter().any(|fd| closed_on_exec(*fd)));
+        let resume = parse(env.strip_prefix("USBKVM_RESUME=").unwrap()).unwrap();
+        assert!(fds.iter().all(|fd| closed_on_exec(*fd)));
+        assert_eq!((resume.ffs, resume.silent), (ffs, true));
+        resume
+    }
+
+    #[tokio::test]
+    async fn the_next_process_takes_over_the_state() {
+        let (pipeline, hooks) = daemon();
+        // Two pixels written to the screen memory.
+        pipeline.shared.lock().process(&[0xaf, 0x68, 0, 0, 0, 2, 0x12, 0x34, 0x56, 0x78]);
+        assert!(hooks.app().hid.send_keyboard(&[crate::hid::KeyScan::new(0xE1, true)], false).await);
+        hooks.keyboard_leds(2);
+        hooks.app().update_agents_state(|s| s.paused = true);
+        let (_frozen, held) = hooks.app().hid.freeze().unwrap();
+        let (_agents, kept) = hooks.app().freeze();
+        let state = memfd().unwrap();
+        write_handover(&state, &held, kept, &[0xaf, 0x68], &pipeline.shared.lock()).unwrap();
+
+        let (next, next_hooks) = daemon();
+        assert_ne!(next.framebuffer_hash(), pipeline.framebuffer_hash());
+        assert_eq!(hand_over(state).restore(&next, next_hooks.app()).unwrap(), [0xaf, 0x68]);
+        assert_eq!(next.framebuffer_hash(), pipeline.framebuffer_hash());
+        assert_eq!(next_hooks.app().hid.try_held().unwrap().keys, [0xE1]);
+        // The host does not send its LEDs again: it saw no re-plug.
+        assert_eq!(next_hooks.app().leds(), 2);
+        assert!(next_hooks.app().agents_state().paused);
+    }
+
+    /// The receive loop's parts. The reads come from a pipe: empty, they fail with EAGAIN, as
+    /// on an endpoint the host disabled.
+    struct Receiver {
+        pipeline: Arc<Pipeline>,
+        hooks: Hooks,
+        decoder: Decoder,
+        reader: BulkReader,
+        host: std::io::PipeWriter,
+        usb: UsbState,
+        restarter: Restarter,
+    }
+
+    impl Receiver {
+        fn new() -> Self {
+            let (pipeline, hooks) = daemon();
+            let (bulk, host) = std::io::pipe().unwrap();
+            // SAFETY: fcntl on a descriptor this function owns.
+            assert_eq!(unsafe { libc::fcntl(bulk.as_raw_fd(), libc::F_SETFL, libc::O_NONBLOCK) }, 0);
+            let reader = BulkReader::new(File::from(std::os::fd::OwnedFd::from(bulk)), 2, 4096).unwrap();
+            let usb = UsbState::new(usbg::configfs::Gadget::new("/nonexistent"), String::new(), "/nonexistent/detached".into());
+            // No ep0, so the exec cannot be prepared: an attempt that gets that far fails.
+            let restarter = Restarter::new(-1, StopToken::new(), false);
+            let receiver = Receiver { decoder: pipeline.decoder(), pipeline, hooks, reader, host, usb, restarter };
+            receiver.enable(true);
+            receiver
+        }
+
+        fn enable(&self, enabled: bool) {
+            self.usb.set_ffs_state(FfsState { bound: true, enabled, suspended: false });
+        }
+
+        /// Two pixels, without the frame sync that ends a frame.
+        fn draw_part_of_a_frame(&mut self) {
+            self.host.write_all(&[0xaf, 0x68, 0, 0, 0, 2, 0x12, 0x34, 0x56, 0x78]).unwrap();
+            let data = self.reader.next(Some(Duration::from_secs(10))).unwrap().expect("a transfer").data().to_vec();
+            self.restarter.take(&data, &mut self.decoder, &self.pipeline, &self.hooks, &self.usb);
+        }
+
+        /// What a restart waits for, `None` when it goes as far as the exec.
+        fn waits_for(&mut self) -> Option<&'static str> {
+            self.restarter.waiting_for = "";
+            let result = self.restarter.attempt(&mut self.reader, &mut self.decoder, &self.pipeline, &self.hooks, &self.usb, Instant::now());
+            self.reader.set_queued_target(2);
+            match result {
+                Ok(()) => Some(self.restarter.waiting_for),
+                Err(e) => {
+                    assert_eq!(e.raw_os_error(), Some(libc::EBADF), "{e}");
+                    None
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_frame_the_host_left_unfinished_does_not_hold_up_a_restart() {
+        let mut r = Receiver::new();
+        r.draw_part_of_a_frame();
+        assert!(r.waits_for().is_some_and(|w| w.contains("pause its drawing")));
+
+        // The host leaves and is back, drawing nothing: the receive loop finds its reads failed.
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while !r.restarter.ended_with_sync && Instant::now() < deadline {
+            let detached = AtomicBool::new(false);
+            std::thread::scope(|scope| {
+                scope.spawn(|| {
+                    std::thread::sleep(Duration::from_millis(20));
+                    detached.store(true, Ordering::SeqCst);
+                });
+                super::super::receive_loop(&mut r.reader, &mut r.decoder, &mut r.restarter, &r.pipeline, &r.usb, &r.hooks, &detached);
+            });
+        }
+        assert_eq!(r.waits_for(), None);
+
+        // The same when a restart is asked for while the host is away.
+        r.draw_part_of_a_frame();
+        r.enable(false);
+        r.reader.submit().unwrap();
+        assert_eq!(r.waits_for(), None);
+        r.enable(true);
+        assert_eq!(r.waits_for(), None);
+    }
+
+    #[tokio::test]
+    async fn an_agent_releases_what_it_holds_before_a_restart() {
+        use crate::hid::KeyScan;
+        let mut r = Receiver::new();
+        let app = r.hooks.app().clone();
+        let batch = app.agent_lock.lock().await;
+        assert_eq!(r.waits_for(), None);
+        assert!(app.hid.send_keyboard(&[KeyScan::new(0xE1, true)], false).await);
+        assert!(r.waits_for().is_some_and(|w| w.contains("an agent")));
+        assert!(app.hid.send_keyboard(&[KeyScan::new(0xE1, false)], false).await);
+        assert_eq!(r.waits_for(), None);
+        drop(batch);
+        // A key held from the web UI goes along: its page releases it.
+        assert!(app.hid.send_keyboard(&[KeyScan::new(0xE1, true)], false).await);
+        assert_eq!(r.waits_for(), None);
+    }
+
+    #[test]
+    fn another_layout_is_refused() {
+        let (pipeline, hooks) = daemon();
+        let (_frozen, held) = hooks.app().hid.freeze().unwrap();
+        let file = || {
+            let state = memfd().unwrap();
+            write_handover(&state, &held, [0; KEPT_LEN], &[], &pipeline.shared.lock()).unwrap();
+            state
+        };
+        let refused = |state: File| {
+            let (next, next_hooks) = daemon();
+            hand_over(state).restore(&next, next_hooks.app()).unwrap_err().to_string()
+        };
+        let mut other = file();
+        other.rewind().unwrap();
+        other.write_all(&(FORMAT + 1).to_le_bytes()).unwrap();
+        assert_eq!(refused(other), "handover: another format");
+        let mut longer = file();
+        longer.write_all(&[0]).unwrap();
+        assert_eq!(refused(longer), "handover: trailing bytes");
+        let shorter = file();
+        shorter.set_len(shorter.metadata().unwrap().len() - 1).unwrap();
+        refused(shorter);
+    }
+
+    #[test]
+    fn only_a_value_naming_open_files_is_taken() {
+        // Closed by the last case, which takes it before it finds it named twice.
+        let open = File::open("/dev/null").unwrap().into_raw_fd();
+        for bad in ["", "1,2", "a,b,c,1,1,0,0", "0,1,2,1,1,0,0", "-1,-1,-1,1,1,0,0", "1000000,1000001,1000002,1,1,0,0"] {
+            assert!(parse(bad).is_err(), "{bad}");
+        }
+        assert!(parse(&format!("{open},1,1,0,0")).is_err());
+        assert!(parse(&format!("{open},{open},{open},1,1,0,0")).is_err());
+    }
 }

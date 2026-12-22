@@ -12,7 +12,7 @@ use web_sys::{AbortSignal, Blob, BlobPropertyBag, CanvasRenderingContext2d, Html
 
 use super::{BodyReader, Hooks, u16_le, u32_le};
 use crate::dom::{Interval, error_message, window};
-use crate::http::{Req, Res, content_type, fetch, status_text};
+use crate::http::{Req, Res, check_ok, content_type, fetch};
 
 const CONTENT_TYPE: &str = "image/mjpeg+rects";
 const HEADER_SIZE: usize = 12;
@@ -41,16 +41,14 @@ pub async fn fetch_rects(
     context.set_image_smoothing_enabled(false);
 
     let response = fetch(url, Req { accept: Some(CONTENT_TYPE), signal: Some(signal), ..Default::default() }).await?;
-    if !response.ok() {
-        return Err(status_text(&response));
-    } else if content_type(&response) != CONTENT_TYPE {
+    check_ok(&response).await?;
+    if content_type(&response) != CONTENT_TYPE {
         return Err("Received invalid content type from server".into());
     }
     let header = |name: &str| response.headers().get(name).ok().flatten();
     on_params(header("X-Jpeg-Quality"), header("X-Jpeg-Subsampling"));
 
     let mut reader = BodyReader::new(&response)?;
-    (hooks.on_ready)().await;
 
     let stats = Rc::new(Cell::new(Stats::default()));
     let _stats_timer = {

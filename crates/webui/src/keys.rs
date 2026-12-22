@@ -4,15 +4,31 @@
 //! Text is handled in UTF-16 code units, as the browser gives it: unsupported positions
 //! are UTF-16 indices.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap};
 
 use usbkvm_api::KeyEvent;
 
+use crate::input_queue::Input;
+
 /// HID usage of the Enter key.
 pub const ENTER: u8 = 40;
+pub const BACKSPACE: u8 = 42;
+const CAPS_LOCK: u8 = 57;
 /// HID usages of the eight modifiers, Left Control to Right GUI.
 pub const MODIFIER_USAGES: [u8; 8] = [224, 225, 226, 227, 228, 229, 230, 231];
-pub const CONTROL_LEFT: u8 = 224;
+const CONTROL_LEFT: u8 = 224;
+const META_LEFT: u8 = 227;
+const META_RIGHT: u8 = 231;
+
+impl Input for KeyEvent {
+    fn changes(&self) -> Vec<(u8, bool)> {
+        vec![(self.scan_code, self.is_down)]
+    }
+
+    fn release(keys: &BTreeSet<u8>, held: &BTreeSet<u8>) -> Vec<Self> {
+        release_keys(keys, held)
+    }
+}
 
 /// HID usage for a `KeyboardEvent.code` or `KeyboardEvent.key` name, 0 when there is none.
 ///
@@ -31,10 +47,10 @@ fn usage(name: &str) -> u8 {
         "AudioVolumeUp" => 128,   // Volume Up
         "Backquote" => 53,        // `
         "Backslash" => 49,        // \
-        "Backspace" => 42,        // Backspace
+        "Backspace" => BACKSPACE, // Backspace
         "BracketLeft" => 47,      // [
         "BracketRight" => 48,     // ]
-        "CapsLock" => 57,         // Caps Lock
+        "CapsLock" => CAPS_LOCK,  // Caps Lock
         "Comma" => 54,            // ,
         "ContextMenu" => 118,     // Menu
         "ControlLeft" => 224,     // Left Ctrl
@@ -185,7 +201,7 @@ fn is_non_char_key(name: &str) -> bool {
         name,
         // KeyboardEvent.code
         "AltLeft" | "AltRight" | "ArrowDown" | "ArrowLeft" | "ArrowRight" | "ArrowUp" | "AudioVolumeDown" | "AudioVolumeMute"
-            | "AudioVolumeUp" | "CapsLock" | "ContextMenu" | "ControlLeft" | "ControlRight" | "End" | "Escape" | "Home" | "Insert"
+            | "AudioVolumeUp" | "CapsLock" | "ContextMenu" | "ControlLeft" | "ControlRight" | "Delete" | "End" | "Escape" | "Home" | "Insert"
             | "MetaLeft" | "MetaRight" | "NumLock" | "PageDown" | "PageUp" | "Pause" | "PrintScreen" | "ScrollLock" | "Tab"
             // KeyboardEvent.code (compatibility)
             | "OSLeft" | "OSRight" | "VolumeDown" | "VolumeMute" | "VolumeUp"
@@ -199,8 +215,8 @@ fn is_non_char_key(name: &str) -> bool {
 }
 
 /// A key event that is sent as a key press even while the phone keyboard types characters.
-pub fn is_non_char_input(ctrl: bool, alt: bool, code: &str, key: &str) -> bool {
-    ctrl || alt || is_non_char_key(if code.is_empty() { key } else { code })
+pub fn is_non_char_input(ctrl_alt_or_meta: bool, code: &str, key: &str) -> bool {
+    ctrl_alt_or_meta || is_non_char_key(if code.is_empty() { key } else { code })
 }
 
 /// The layouts of the layout menu (id, name), from <https://kbdlayout.info/>
@@ -275,6 +291,14 @@ pub fn hid_codes_from_text(text: &[u16], layout: &KeyboardLayout, unsupported: &
     codes
 }
 
+/// `codes` in `layout`, as they have to be pressed to type the same while Caps Lock is on.
+pub fn for_caps_lock(mut codes: Vec<Vec<u8>>, layout: &str, caps_lock: bool) -> Vec<Vec<u8>> {
+    if caps_lock {
+        codes.iter_mut().for_each(|chord| usbkvm_api::undo_caps_lock(layout, chord));
+    }
+    codes
+}
+
 /// The HID usage of a key event; a key without `code` (some phone keyboards) is looked up
 /// as a character in `layout`.
 pub fn hid_code_from_key_event(code: &str, key: &str, layout: Option<&KeyboardLayout>) -> u8 {
@@ -294,6 +318,44 @@ pub fn hid_code_from_key_event(code: &str, key: &str, layout: Option<&KeyboardLa
     usage
 }
 
+/// The events for a key event of the keyboard, while the user has `pressed` down. macOS browsers
+/// send no keyup for a key released while Cmd is down, and report Caps Lock as a state (keydown
+/// when it turns on, keyup when it turns off), so there these keys are pressed and released at
+/// once, and Cmd going up releases what was pressed before it.
+pub fn key_events(is_mac: bool, meta: bool, scan_code: u8, is_down: bool, pressed: &BTreeSet<u8>) -> Vec<KeyEvent> {
+    let modifier = MODIFIER_USAGES.contains(&scan_code);
+    if is_mac && (scan_code == CAPS_LOCK || (meta && is_down && !modifier)) {
+        return codes_to_events(&[vec![scan_code]]);
+    }
+    let mut events = Vec::new();
+    if is_mac && !is_down && matches!(scan_code, META_LEFT | META_RIGHT) {
+        events.extend(pressed.iter().filter(|usage| !MODIFIER_USAGES.contains(usage)).map(|&scan_code| KeyEvent { scan_code, is_down: false, delay: None }));
+    }
+    events.push(KeyEvent { scan_code, is_down, delay: None });
+    events
+}
+
+/// Whether `events` leave other modifiers held than those in `pressed` (a chord that presses and
+/// releases its own does not).
+pub fn changes_modifiers(events: &[KeyEvent], pressed: &BTreeSet<u8>) -> bool {
+    MODIFIER_USAGES.iter().any(|&usage| {
+        let last = events.iter().rev().find(|event| event.scan_code == usage);
+        last.is_some_and(|event| event.is_down != pressed.contains(&usage))
+    })
+}
+
+/// Releases `keys`, some or all of the `held` ones. Alt or Win released alone opens the menu
+/// bar or Start; a Ctrl tap first prevents it.
+pub fn release_keys(keys: &BTreeSet<u8>, held: &BTreeSet<u8>) -> Vec<KeyEvent> {
+    let mut events = Vec::new();
+    if keys.iter().any(|usage| matches!(usage, 226 | 227 | 230 | 231)) && !held.iter().any(|usage| matches!(usage, 224 | 228)) {
+        events.push(KeyEvent { scan_code: CONTROL_LEFT, is_down: true, delay: None });
+        events.push(KeyEvent { scan_code: CONTROL_LEFT, is_down: false, delay: Some(30) });
+    }
+    events.extend(keys.iter().map(|&scan_code| KeyEvent { scan_code, is_down: false, delay: None }));
+    events
+}
+
 /// Presses and releases for key combinations: each pressed in order and released in reverse.
 pub fn codes_to_events(codes: &[Vec<u8>]) -> Vec<KeyEvent> {
     let mut events = Vec::new();
@@ -308,7 +370,7 @@ pub fn codes_to_events(codes: &[Vec<u8>]) -> Vec<KeyEvent> {
 /// groups separated by `,`, keys by `+`, each with an optional `:down`, `:up` or `:toggle`
 /// (`toggle` presses a key that is up in `down_keys` and releases one that is down).
 /// A combination leaves any already held modifiers in place unless explicitly instructed.
-pub fn sequence_events(sequence: &str, down_keys: &HashSet<u8>, delay: Option<u8>) -> Result<Vec<KeyEvent>, String> {
+pub fn sequence_events(sequence: &str, down_keys: &BTreeSet<u8>, delay: Option<u8>) -> Result<Vec<KeyEvent>, String> {
     let mut events = Vec::new();
     for group in sequence.split(',') {
         let mut keys = Vec::new();
@@ -386,6 +448,14 @@ mod tests {
     }
 
     #[test]
+    fn text_with_caps_lock_on() {
+        let codes = hid_codes_from_text(&utf16("aA1\u{f1}\n"), &layout("kbdusx"), &mut Vec::new());
+        assert_eq!(for_caps_lock(codes.clone(), "kbdusx", false), codes);
+        let swapped = [vec![0xE1, 4], vec![4], vec![30], vec![0xE1, 0xE6, 17], vec![ENTER]];
+        assert_eq!(for_caps_lock(codes, "kbdusx", true), swapped);
+    }
+
+    #[test]
     fn every_layout_parses_and_ships() {
         for (id, _) in KEYBOARD_LAYOUTS {
             layout(id);
@@ -410,13 +480,15 @@ mod tests {
 
     #[test]
     fn non_char_keys() {
-        assert!(is_non_char_input(false, false, "F1", ""));
-        assert!(is_non_char_input(false, false, "F24", ""));
-        assert!(!is_non_char_input(false, false, "F25", ""));
-        assert!(!is_non_char_input(false, false, "F01", ""));
-        assert!(!is_non_char_input(false, false, "KeyA", "a"));
-        assert!(is_non_char_input(true, false, "KeyA", "a"));
-        assert!(is_non_char_input(false, false, "", "Meta"));
+        assert!(is_non_char_input(false, "F1", ""));
+        assert!(is_non_char_input(false, "F24", ""));
+        assert!(!is_non_char_input(false, "F25", ""));
+        assert!(!is_non_char_input(false, "F01", ""));
+        assert!(!is_non_char_input(false, "KeyA", "a"));
+        assert!(is_non_char_input(true, "KeyA", "a"));
+        assert!(is_non_char_input(false, "", "Meta"));
+        assert!(is_non_char_input(false, "Delete", "Delete"));
+        assert!(!is_non_char_input(false, "Backspace", "Backspace"));
     }
 
     #[test]
@@ -430,8 +502,8 @@ mod tests {
 
     #[test]
     fn sequences() {
-        let down = HashSet::from([224]);
-        let events = sequence_events("ControlLeft+AltLeft+Delete", &HashSet::new(), Some(20)).unwrap();
+        let down = BTreeSet::from([224]);
+        let events = sequence_events("ControlLeft+AltLeft+Delete", &BTreeSet::new(), Some(20)).unwrap();
         let flat: Vec<_> = events.iter().map(|e| (e.scan_code, e.is_down)).collect();
         assert_eq!(flat, [(224, true), (226, true), (76, true), (76, false), (226, false), (224, false)]);
         assert!(events.iter().all(|e| e.delay == Some(20)));
@@ -444,9 +516,61 @@ mod tests {
     #[test]
     fn shortcuts_keep_held_modifiers() {
         for (shortcut, modifier, key) in [("AltLeft+Tab", 226, 43), ("MetaLeft+KeyL", 227, 15)] {
-            let events = sequence_events(shortcut, &HashSet::from([modifier]), None).unwrap();
+            let events = sequence_events(shortcut, &BTreeSet::from([modifier]), None).unwrap();
             assert_eq!(events, [KeyEvent { scan_code: key, is_down: true, delay: None }, KeyEvent { scan_code: key, is_down: false, delay: None }]);
         }
+    }
+
+    fn flat(events: &[KeyEvent]) -> Vec<(u8, bool)> {
+        events.iter().map(|e| (e.scan_code, e.is_down)).collect()
+    }
+
+    #[test]
+    fn keys_pressed_with_cmd_are_released_on_a_mac() {
+        let none = BTreeSet::new();
+        // Cmd+R: macOS sends no keyup for the R.
+        assert_eq!(flat(&key_events(true, true, 21, true, &none)), [(21, true), (21, false)]);
+        assert_eq!(flat(&key_events(false, true, 21, true, &none)), [(21, true)]);
+        // Cmd itself and other modifiers are held.
+        assert_eq!(flat(&key_events(true, true, 227, true, &none)), [(227, true)]);
+        assert_eq!(flat(&key_events(true, true, 225, true, &none)), [(225, true)]);
+        // A key pressed before Cmd and released under it goes with Cmd.
+        let held = BTreeSet::from([4, 225, 227]);
+        assert_eq!(flat(&key_events(true, false, 227, false, &held)), [(4, false), (227, false)]);
+        assert_eq!(flat(&key_events(false, false, 227, false, &held)), [(227, false)]);
+    }
+
+    #[test]
+    fn caps_lock_is_a_whole_press_on_a_mac() {
+        for is_down in [true, false] {
+            assert_eq!(flat(&key_events(true, false, 57, is_down, &BTreeSet::new())), [(57, true), (57, false)]);
+            assert_eq!(flat(&key_events(false, false, 57, is_down, &BTreeSet::new())), [(57, is_down)]);
+        }
+    }
+
+    #[test]
+    fn alt_and_win_are_not_released_as_a_tap() {
+        let release = |keys: &[u8], held: &[u8]| flat(&release_keys(&keys.iter().copied().collect(), &held.iter().copied().collect()));
+        assert_eq!(release(&[227], &[227]), [(224, true), (224, false), (227, false)]);
+        assert_eq!(release(&[4, 226], &[4, 226]), [(224, true), (224, false), (4, false), (226, false)]);
+        // Ctrl is held with it, by the user or for the release: no tap.
+        assert_eq!(release(&[224, 226], &[224, 226]), [(224, false), (226, false)]);
+        assert_eq!(release(&[226], &[226, 228]), [(226, false)]);
+        assert_eq!(release(&[4, 225], &[4, 225]), [(4, false), (225, false)]);
+        assert!(release(&[], &[]).is_empty());
+    }
+
+    #[test]
+    fn only_a_modifier_left_held_or_released_counts_as_a_change() {
+        let changes = |sequence: &str, pressed: &[u8]| {
+            let pressed = pressed.iter().copied().collect();
+            changes_modifiers(&sequence_events(sequence, &pressed, None).unwrap(), &pressed)
+        };
+        assert!(changes("ControlLeft:toggle", &[]));
+        assert!(changes("ControlLeft:toggle", &[4, 224]));
+        assert!(!changes("ControlLeft:down", &[224]));
+        assert!(!changes("ControlLeft+AltLeft+Delete", &[]));
+        assert!(!changes("KeyA:down", &[225]));
     }
 
     #[test]

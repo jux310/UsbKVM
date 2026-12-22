@@ -241,13 +241,10 @@ pub fn run(pid: u32) -> Result<String, String> {
     if !systemctl(&["show", "-P", "PassEnvironment", "usbkvm"])?.trim().is_empty() {
         return Err(format!("the unit passes on systemd's own environment (PassEnvironment), which can change unseen: {restart}"));
     }
-    let (was, will) = (launch(&started.files), launch(&now.files));
-    // Also systemd's own reading of the loaded unit, whatever the text looks like.
-    let environment_files = systemctl(&["show", "-P", "EnvironmentFiles", "usbkvm"])?;
-    if !environment_files.trim().is_empty() || was.iter().chain(&will).any(|l| l.starts_with("EnvironmentFile=")) {
+    if !systemctl(&["show", "-P", "EnvironmentFiles", "usbkvm"])?.trim().is_empty() {
         return Err(format!("the unit reads an EnvironmentFile, which can change without it: {restart}"));
     }
-    if was != will {
+    if launch(&started.files) != launch(&now.files) {
         return Err(format!("the unit starts the daemon differently now: {restart}"));
     }
 

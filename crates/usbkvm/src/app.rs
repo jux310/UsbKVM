@@ -2,7 +2,7 @@
 
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU8, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
 use crate::agent::layout::KeyboardLayout;
@@ -18,6 +18,9 @@ use crate::settings::EncoderSettings;
 /// Largest screen the device model accepts.
 pub const MAX_SCREEN_WIDTH: i32 = 1920;
 pub const MAX_SCREEN_HEIGHT: i32 = 1080;
+
+/// Bytes of [`App::freeze`]: keyboard LEDs and whether agents are paused.
+pub const KEPT_LEN: usize = 2;
 
 /// Server settings taken from the command line.
 #[derive(Clone, Debug, Default)]
@@ -131,6 +134,21 @@ impl App {
         self.agents.lock().unwrap_or_else(|e| e.into_inner()).clone()
     }
 
+    /// For a restart in place: the keyboard LEDs (the host sees no re-plug, so it does not
+    /// send them again) and whether agents are paused. No pause is accepted while the guard
+    /// is held, so none is lost.
+    pub fn freeze(&self) -> (MutexGuard<'_, AgentsStateResponse>, [u8; KEPT_LEN]) {
+        let agents = self.agents.lock().unwrap_or_else(|e| e.into_inner());
+        let kept = [self.leds(), agents.paused as u8];
+        (agents, kept)
+    }
+
+    /// Takes over what [`Self::freeze`] returned in the previous process.
+    pub fn thaw(&self, kept: [u8; KEPT_LEN]) {
+        self.leds.store(kept[0], Ordering::Relaxed);
+        self.agents.lock().unwrap_or_else(|e| e.into_inner()).paused = kept[1] != 0;
+    }
+
     /// Updates the agent state and publishes an `agents/state` event when it changed.
     pub fn update_agents_state(&self, update: impl FnOnce(&mut AgentsStateResponse)) {
         let mut agents = self.agents.lock().unwrap_or_else(|e| e.into_inner());
@@ -181,8 +199,8 @@ impl Hooks {
     /// Call on every FunctionFS state change with the UDC state read then; publishes a
     /// `usb/state` event when the attached state changed.
     pub fn usb_state(&self, state: UdcState) {
-        // Configured again (after a suspend, say): release what a timed-out report may have
-        // left pressed on the host.
+        // Configured again (after a suspend or a bus reset, say): release what a report that
+        // did not get through may have left pressed.
         if state == UdcState::Configured
             && let Some(runtime) = &self.app.runtime
         {

@@ -10,8 +10,8 @@ use std::rc::Rc;
 use js_sys::Date;
 use web_sys::{Event, HtmlSelectElement};
 
-use crate::dom::{CAPTURE_PASSIVE, Opts, clear_timeout, console_error, document, on, set_timeout, spawn, window};
-use crate::key_queue::LocalFuture;
+use crate::dom::{CAPTURE_PASSIVE, Opts, clear_timeout, console_error, document, ends_within, on, set_timeout, spawn, window};
+use crate::input_queue::LocalFuture;
 use crate::settings;
 
 /// `localStorage`: the time of the last input in any tab of this browser (ms since the epoch).
@@ -19,6 +19,11 @@ const SHARED_KEY: &str = "lastActivity";
 /// How often a tab records its input there.
 const SHARE_EVERY_MS: f64 = 5000.0;
 const DEFAULT_SECS: u32 = 900;
+/// The lock screen waits this long for what runs before it: a request hangs while the network
+/// is gone, and the last image would stay visible.
+const BEFORE_LOCK_MS: i32 = 2000;
+/// The session then ends this much later at most: releasing the keys may still need it.
+const BEFORE_LOGOUT_MS: i32 = 10_000;
 
 type Hook = Rc<dyn Fn() -> LocalFuture<()>>;
 
@@ -59,8 +64,8 @@ pub fn set_password(set: bool) {
     PASSWORD_SET.set(set);
 }
 
-/// Starts counting. `before_lock` runs first (releasing held keys and buttons), then the lock
-/// screen shows and `on_lock` stops the stream.
+/// Starts counting. `before_lock` runs first (releasing held keys and buttons), but not for
+/// long ([`BEFORE_LOCK_MS`]), then the lock screen shows and `on_lock` stops the stream.
 pub fn init(select: &HtmlSelectElement, before_lock: impl Fn() -> LocalFuture<()> + 'static, on_lock: impl Fn() + 'static) {
     BEFORE_LOCK.set(Some(Rc::new(before_lock)));
     ON_LOCK.set(Some(Rc::new(on_lock)));
@@ -78,7 +83,8 @@ pub fn init(select: &HtmlSelectElement, before_lock: impl Fn() -> LocalFuture<()
     schedule();
 }
 
-fn record_input() {
+/// The page is in use: it got input, or still types a text.
+pub fn record_input() {
     let now = Date::now();
     LAST_INPUT.set(now);
     if now - SHARED_AT.get() >= SHARE_EVERY_MS {
@@ -111,13 +117,19 @@ fn schedule() {
 async fn lock() {
     let secs = TIMEOUT_SECS.get();
     let hook = BEFORE_LOCK.with_borrow(Clone::clone);
-    if let Some(hook) = hook {
-        hook().await;
+    let mut unfinished = hook.map(|hook| hook());
+    if let Some(work) = &mut unfinished
+        && ends_within(work, BEFORE_LOCK_MS).await
+    {
+        unfinished = None;
     }
     let password = PASSWORD_SET.get();
     crate::lock::show_idle(password, &describe(secs));
     if let Some(on_lock) = ON_LOCK.with_borrow(Clone::clone) {
         on_lock();
+    }
+    if password && let Some(work) = &mut unfinished {
+        ends_within(work, BEFORE_LOGOUT_MS).await;
     }
     if password
         && Date::now() - last_shared_input() >= f64::from(secs) * 1000.0
