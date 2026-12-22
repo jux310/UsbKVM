@@ -22,7 +22,7 @@ use crate::stats::{self, Counter};
 use crate::store::FrameStore;
 use crate::sync::{Signal, block_on_timeout, lock};
 use crate::tiles::DirtyTiles;
-use crate::v4l2::{DEFAULT_DEVICE, V4l2Encoder, V4l2Options};
+use crate::v4l2::{DEFAULT_DEVICE, V4l2Encoder, V4l2Options, copy_rgb565};
 use crate::wire::{H264_HEADER_SIZE, h264_header};
 use std::collections::VecDeque;
 use std::future::{Future, poll_fn};
@@ -220,23 +220,6 @@ fn run(inner: Arc<Inner>, stop: Arc<AtomicBool>, previous: Option<JoinHandle<()>
     }
 }
 
-/// Copies the screen into the encoder's RGB565 buffer (coded size = size rounded up to
-/// even), repeating the last column and row for odd sizes.
-fn copy_frame(pixels: &[u16], width: usize, height: usize, destination: &mut [u8], stride: usize) {
-    let coded_width = (width + 1) & !1;
-    let coded_height = (height + 1) & !1;
-    let row_bytes = width * 2;
-    let source = crate::as_le_bytes(pixels);
-    for y in 0..coded_height {
-        let row = &mut destination[y * stride..y * stride + coded_width * 2];
-        let from = y.min(height - 1) * row_bytes;
-        row[..row_bytes].copy_from_slice(&source[from..from + row_bytes]);
-        if coded_width > width {
-            row.copy_within(row_bytes - 2..row_bytes, row_bytes);
-        }
-    }
-}
-
 // Forced IDRs are spaced by MIN_KEY_FRAME_INTERVAL.
 fn key_frame_due(needs_key_frame: bool, last_key_frame: Option<Instant>, now: Instant) -> bool {
     needs_key_frame && last_key_frame.is_none_or(|t| now - t >= MIN_KEY_FRAME_INTERVAL)
@@ -306,7 +289,7 @@ fn encode_loop(inner: &Inner, stop: &AtomicBool) -> io::Result<()> {
             let idle_frame_due = takes_delta && now - last_frame >= IDLE_FRAME_INTERVAL;
             encode = size_matches && (((changed || idle_frame_due) && takes_delta) || key_frame_due);
             if encode {
-                copy_frame(frame.pixels(), width, height, encoder.pending_frame(), layout.stride);
+                copy_rgb565(encoder.pending_frame(), layout.stride, crate::as_le_bytes(frame.pixels()), width * 2, width, height);
             }
         }
 
@@ -483,19 +466,6 @@ impl Deref for H264Packet {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn copy_frame_pads_odd_sizes() {
-        let (w, h) = (3, 3);
-        let px: Vec<u16> = (1..=9).collect();
-        let stride = 10;
-        let mut dst = vec![0u8; stride * 4];
-        copy_frame(&px, w, h, &mut dst, stride);
-        let row = |y: usize| -> Vec<u16> { (0..4).map(|x| u16::from_le_bytes([dst[y * stride + 2 * x], dst[y * stride + 2 * x + 1]])).collect() };
-        assert_eq!(row(0), [1, 2, 3, 3]);
-        assert_eq!(row(2), [7, 8, 9, 9]);
-        assert_eq!(row(3), [7, 8, 9, 9]);
-    }
 
     #[test]
     fn packet_bytes() {
