@@ -30,15 +30,15 @@ impl ServerCertVerifier for ExpectCert {
     }
 
     fn verify_tls12_signature(&self, message: &[u8], cert: &CertificateDer<'_>, dss: &DigitallySignedStruct) -> Result<HandshakeSignatureValid, rustls::Error> {
-        rustls::crypto::verify_tls12_signature(message, cert, dss, &rustls::crypto::ring::default_provider().signature_verification_algorithms)
+        rustls::crypto::verify_tls12_signature(message, cert, dss, &usbkvm::tls::crypto_provider().signature_verification_algorithms)
     }
 
     fn verify_tls13_signature(&self, message: &[u8], cert: &CertificateDer<'_>, dss: &DigitallySignedStruct) -> Result<HandshakeSignatureValid, rustls::Error> {
-        rustls::crypto::verify_tls13_signature(message, cert, dss, &rustls::crypto::ring::default_provider().signature_verification_algorithms)
+        rustls::crypto::verify_tls13_signature(message, cert, dss, &usbkvm::tls::crypto_provider().signature_verification_algorithms)
     }
 
     fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
-        rustls::crypto::ring::default_provider().signature_verification_algorithms.supported_schemes()
+        usbkvm::tls::crypto_provider().signature_verification_algorithms.supported_schemes()
     }
 }
 
@@ -48,7 +48,7 @@ async fn https_get(
     version: &'static rustls::SupportedProtocolVersion,
     h2: bool,
 ) -> (http::StatusCode, http::Version, String, Option<rustls::ProtocolVersion>) {
-    let mut config = rustls::ClientConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
+    let mut config = rustls::ClientConfig::builder_with_provider(Arc::new(usbkvm::tls::crypto_provider()))
         .with_protocol_versions(&[version])
         .unwrap()
         .dangerous()
@@ -114,7 +114,7 @@ async fn https_with_auto_created_certificate() {
     assert_eq!(negotiated, Some(rustls::ProtocolVersion::TLSv1_2));
 
     // The tls1.2 listener refuses TLS 1.3.
-    let mut config = rustls::ClientConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
+    let mut config = rustls::ClientConfig::builder_with_provider(Arc::new(usbkvm::tls::crypto_provider()))
         .with_protocol_versions(&[&rustls::version::TLS13])
         .unwrap()
         .dangerous()

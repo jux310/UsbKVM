@@ -12,13 +12,10 @@ use crate::{Res, repo};
 /// The Docker build: the web UI on the build machine's platform, then the arm64 binary.
 const RECIPE: &str = r#"# check=skip=FromPlatformFlagConstDisallowed
 # The web UI (crates/webui, WebAssembly) does not depend on the target: build it on the
-# host's platform with `cargo xtask web` (xtask links libjpeg-turbo through the video crate).
+# host's platform with `cargo xtask web`.
 # The wasm-bindgen CLI must be the crate's version (from Cargo.lock).
 FROM --platform=$BUILDPLATFORM rust:1-bookworm AS web
-RUN apt-get update \
-    && apt-get install -y --no-install-recommends libturbojpeg0-dev \
-    && rm -rf /var/lib/apt/lists/* \
-    && rustup target add wasm32-unknown-unknown
+RUN rustup target add wasm32-unknown-unknown
 WORKDIR /src
 COPY Cargo.lock ./
 RUN cargo install wasm-bindgen-cli --locked --version "$(sed -n '/^name = "wasm-bindgen"$/{n;s/^version = "\(.*\)"$/\1/p;}' Cargo.lock)"

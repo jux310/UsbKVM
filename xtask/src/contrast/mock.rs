@@ -44,25 +44,10 @@ impl State {
     }
 }
 
-/// The remote screen: a 1920x1080 diagonal gradient from #2b4a6f to #6a8f6e.
-fn gradient_jpeg() -> Result<Vec<u8>, String> {
-    let (width, height) = (1920usize, 1080usize);
-    let (from, to) = ([0x2b, 0x4a, 0x6f], [0x6a, 0x8f, 0x6e]);
-    let mut rgbx = vec![0u8; width * height * 4];
-    for y in 0..height {
-        for x in 0..width {
-            let t = (x + y) as f64 / (width + height - 2) as f64;
-            let pixel = &mut rgbx[(y * width + x) * 4..][..4];
-            for c in 0..3 {
-                pixel[c] = (from[c] as f64 + (to[c] as f64 - from[c] as f64) * t).round() as u8;
-            }
-        }
-    }
-    let mut compressor = video::jpeg::Compressor::new(80, video::jpeg::Subsampling::S420).map_err(|e| e.to_string())?;
-    let mut jpeg = Vec::new();
-    compressor.compress_rgbx(&rgbx, width, width * 4, height, &mut jpeg, None).map_err(|e| e.to_string())?;
-    Ok(jpeg)
-}
+/// The remote screen as a `data:` URL: a 1920x1080 diagonal gradient, encoded by Chrome.
+pub const SCREEN_JPEG: &str = "(() => { const c = Object.assign(document.createElement('canvas'), {width: 1920, height: 1080}), x = c.getContext('2d'), \
+     g = x.createLinearGradient(0, 0, 1920, 1080); g.addColorStop(0, '#2b4a6f'); g.addColorStop(1, '#6a8f6e'); \
+     x.fillStyle = g; x.fillRect(0, 0, 1920, 1080); return c.toDataURL('image/jpeg', 0.8); })()";
 
 fn media_type(path: &Path) -> &'static str {
     match path.extension().and_then(|e| e.to_str()).unwrap_or_default() {
@@ -77,8 +62,8 @@ fn media_type(path: &Path) -> &'static str {
 }
 
 /// Serves `dist` and the mock API on a free local port; returns its origin.
-pub fn serve(dist: PathBuf, state: State) -> Result<String, String> {
-    let jpeg = Arc::new(gradient_jpeg()?);
+pub fn serve(dist: PathBuf, state: State, jpeg: Vec<u8>) -> Result<String, String> {
+    let jpeg = Arc::new(jpeg);
     let listener = TcpListener::bind("127.0.0.1:0").map_err(|e| e.to_string())?;
     let origin = format!("http://{}", listener.local_addr().map_err(|e| e.to_string())?);
     std::thread::spawn(move || {
@@ -141,7 +126,9 @@ fn handle(mut stream: TcpStream, dist: &Path, state: &State, jpeg: &[u8]) -> std
             }
             flags.screen_streams.fetch_add(1, Ordering::SeqCst);
             let _open = Open(&flags.screen_streams);
-            let header = video::wire::rect_header(1920, 1080, 0, 0, jpeg.len());
+            // The rect record (docs: Wire bytes): screen size, position, length.
+            let mut header: Vec<u8> = [1920u16, 1080, 0, 0].iter().flat_map(|v| v.to_le_bytes()).collect();
+            header.extend((jpeg.len() as u32).to_le_bytes());
             stream.write_all(b"HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Type: image/mjpeg+rects\r\n\r\n")?;
             stream.write_all(&header)?;
             stream.write_all(jpeg)?;

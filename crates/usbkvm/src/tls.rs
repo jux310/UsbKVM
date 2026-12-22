@@ -81,7 +81,7 @@ pub fn load_certificate(cert_path: Option<&Path>, key_path: Option<&Path>, creat
 
 /// A DER key in PKCS#8, SEC1 (EC) or PKCS#1 (RSA).
 fn der_key(bytes: Vec<u8>) -> Result<PrivateKeyDer<'static>> {
-    let provider = rustls::crypto::ring::default_provider();
+    let provider = crypto_provider();
     for key in [
         PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(bytes.clone())),
         PrivateKeyDer::Sec1(PrivateSec1KeyDer::from(bytes.clone())),
@@ -158,6 +158,13 @@ fn write_pem(cert_path: &Path, key_path: Option<&Path>, cert_pem: &str, key_pem:
     }
 }
 
+/// The cryptography of every TLS connection: ring. rustls deprecates it only for lacking
+/// post-quantum key exchange; its replacement, aws-lc, is a C library built with cmake.
+#[allow(deprecated)]
+pub fn crypto_provider() -> rustls::crypto::CryptoProvider {
+    rustls::crypto::ring::default_provider()
+}
+
 /// Server config for one listener's TLS versions.
 pub fn server_config(cert: &CertifiedKey, versions: TlsVersions) -> Result<Arc<rustls::ServerConfig>> {
     let mut protocol_versions: Vec<&'static rustls::SupportedProtocolVersion> = Vec::new();
@@ -167,7 +174,7 @@ pub fn server_config(cert: &CertifiedKey, versions: TlsVersions) -> Result<Arc<r
     if versions.tls12 {
         protocol_versions.push(&rustls::version::TLS12);
     }
-    let mut config = rustls::ServerConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
+    let mut config = rustls::ServerConfig::builder_with_provider(Arc::new(crypto_provider()))
         .with_protocol_versions(&protocol_versions)?
         .with_no_client_auth()
         .with_single_cert(cert.chain.clone(), cert.key.clone_key())

@@ -13,6 +13,7 @@ mod mock;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+use base64::prelude::*;
 use serde_json::{Value, json};
 
 use crate::{Res, repo, web};
@@ -413,8 +414,12 @@ pub fn run(args: &[String]) -> Res<()> {
     }
 
     let state = State::new();
-    let origin = mock::serve(dist, state.clone())?;
     let browser = Browser::launch()?;
+    let page = browser.new_page((100, 100), false, "light")?;
+    let url = page.evaluate(mock::SCREEN_JPEG)?;
+    page.close();
+    let jpeg = url.as_str().and_then(|u| u.strip_prefix("data:image/jpeg;base64,")).ok_or("Chrome gave no JPEG")?;
+    let origin = mock::serve(dist, state.clone(), BASE64_STANDARD.decode(jpeg).map_err(|e| e.to_string())?)?;
     let mut failures = 0;
     let views = views();
     for theme in ["light", "dark"] {
