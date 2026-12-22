@@ -122,6 +122,11 @@ impl SequentialDecoder {
         self.carry.clone()
     }
 
+    /// Drops the unfinished command: the host went away and will not send the rest.
+    pub fn discard_carry(&mut self) {
+        self.carry.clear();
+    }
+
     /// Decodes one transfer (copying it once when bytes are carried). Empty transfers are
     /// ignored.
     pub fn submit(&mut self, transfer: &[u8]) {
@@ -267,6 +272,14 @@ impl ParallelDecoder {
     pub fn flush(&self) {
         if let Some(par) = &self.par {
             par.flush();
+        }
+    }
+
+    /// Drops the unfinished command once everything submitted has been applied: the host
+    /// went away and will not send the rest.
+    pub fn discard_carry(&mut self) {
+        if let Some(par) = &self.par {
+            par.discard_carry();
         }
     }
 

@@ -689,7 +689,7 @@ In the reference implementation, `crates/displaylink` holds the device model (co
 - Check input bounds before reading every fixed or variable field.
 - Require a valid command prefix at the expected boundary. The byte `0xAF` can occur inside payloads, so scanning for the next occurrence is not a reliable resynchronization strategy.
 - Calculate pixel counts separately from encoded byte lengths. Apply the wrapped-count rule only to `count8` fields.
-- Treat an incomplete command at the end of a transfer as data still to come, not as an error, and bound the carried bytes (64 KiB in the reference implementation).
+- Treat an incomplete command at the end of a transfer as data still to come, not as an error, and bound the carried bytes (64 KiB in the reference implementation). Drop them when the host disables the function: it starts over with a new command.
 - For table loads, check the length range and the entry bytes against available data before allocating memory.
 - Keep reserved status bits and opaque descriptor payloads.
 - On an unknown opcode, report the byte position and drop the rest of the transfer instead of guessing a command length.

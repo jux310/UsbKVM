@@ -19,7 +19,7 @@ use crate::headers::*;
 use crate::{Tables, comp8_skip, comp16_into, wrap256};
 use std::collections::{BTreeMap, VecDeque};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Condvar, Mutex, RwLock};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, RwLock};
 use std::thread::JoinHandle;
 
 /// Largest command fragment carried from one transfer to the next (here
@@ -384,9 +384,9 @@ impl Par {
                         &buf
                     };
                     // Keep a command fragment for the next transfer even if
-                    // none of it could be decoded yet (the sequential decoder
-                    // drops the bytes when nothing was processed); cap it
-                    // so a stream that never parses cannot grow without bound.
+                    // none of it could be decoded yet, like the sequential
+                    // decoder; cap it so a stream that never parses cannot
+                    // grow without bound.
                     let used = sink.commit(Commit::Whole(s), applied);
                     if used < s.len() && s.len() - used <= MAX_CARRY {
                         carry = s[used..].to_vec();
@@ -421,12 +421,22 @@ impl Par {
         self.shared.state.lock().unwrap().carry.clone()
     }
 
+    /// Drops the unfinished command once everything submitted has been applied.
+    pub fn discard_carry(&self) {
+        self.flushed().carry.clear();
+    }
+
     /// Waits until everything submitted has been applied.
     pub fn flush(&self) {
+        drop(self.flushed());
+    }
+
+    fn flushed(&self) -> MutexGuard<'_, State> {
         let mut st = self.shared.state.lock().unwrap();
         while st.committed != st.submitted {
             st = self.shared.done.wait(st).unwrap();
         }
+        st
     }
 }
 

@@ -188,6 +188,15 @@ impl Decoder {
         }
     }
 
+    /// Drops the unfinished command waiting for the next transfer, once every submitted
+    /// transfer has been applied: the host went away and will not send the rest.
+    pub fn discard_carry(&mut self) {
+        match self {
+            Decoder::Sequential(d) => d.discard_carry(),
+            Decoder::Parallel(d) => d.discard_carry(),
+        }
+    }
+
     /// The unfinished command waiting for the next transfer (after [`Self::flush`]).
     pub fn carry(&self) -> Vec<u8> {
         match self {
@@ -245,13 +254,13 @@ impl Pipeline {
         })
     }
 
-    /// A decoder feeding this pipeline: parallel with `--decode-workers` > 0.
     /// Publishes the framebuffer as if the host had just synced (after a restart in place).
     pub fn publish_now(&self) {
         self.publisher.on_frame_sync(&mut View(&mut self.shared.lock()));
         self.publisher.on_transfer_processed(true, false);
     }
 
+    /// A decoder feeding this pipeline: parallel with `--decode-workers` > 0.
     pub fn decoder(&self) -> Decoder {
         if self.workers > 0 {
             println!("Decoding DisplayLink transfers on {} worker thread(s)", self.workers);

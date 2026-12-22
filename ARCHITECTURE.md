@@ -208,8 +208,8 @@ pub trait Observer: Send + Sync {
     // After each transfer, without the lock.
     fn transfer_processed(&self, info: TransferInfo); // ends_with_sync, only_sync, bytes, ahead, apply_ns, decode_ns
 }
-pub struct SequentialDecoder; // new(shared, observer); submit(&[u8]); carried(); overflows
-pub struct ParallelDecoder;   // new(shared, workers, observer); submit(&mut self, &[u8]); flush(); stats() -> ParallelStats { ahead, sequential }
+pub struct SequentialDecoder; // new(shared, observer); submit(&[u8]); carried(); discard_carry(); overflows
+pub struct ParallelDecoder;   // new(shared, workers, observer); submit(&mut self, &[u8]); flush(); discard_carry(); stats() -> ParallelStats { ahead, sequential }
 ```
 
 Notes:
@@ -224,7 +224,9 @@ Notes:
 - Carry, the same in both decoders (`dldecode::par::MAX_CARRY`): bytes left
   by a transfer, also a whole transfer holding only the start of a command,
   are put in front of the next one; more than 64 KiB is dropped (counted in
-  `SequentialDecoder::overflows`).
+  `SequentialDecoder::overflows`). When a read fails because the host disabled
+  the function, the receive loop drops them (`discard_carry`): the host starts
+  over with a new command.
 - `dldecode::Tables::build` panics on a table outside 16..=4096 nodes or with
   a jump past it (`Device` validates LoadDecompTable before building), so
   `comp16`'s unchecked row reads stay inside the tables.

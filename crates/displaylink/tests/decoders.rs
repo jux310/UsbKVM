@@ -174,6 +174,13 @@ impl Decoder {
         }
     }
 
+    fn discard_carry(&mut self) {
+        match self {
+            Decoder::Sequential(d) => d.discard_carry(),
+            Decoder::Parallel(d) => d.discard_carry(),
+        }
+    }
+
     /// The unfinished command left once everything submitted has been applied.
     fn carry(&self) -> Vec<u8> {
         match self {
@@ -376,6 +383,24 @@ fn a_split_write_that_looks_like_a_sync_is_carried() {
     parallel.submit(rest);
     parallel.flush();
     assert_eq!(parallel.carried(), 0);
+}
+
+/// The host goes away in the middle of a command: without the fragment, what it sends when
+/// it is back decodes from its first command on (the mode set comes first).
+#[test]
+fn a_discarded_fragment_does_not_swallow_the_next_mode_set() {
+    let mut cut = vec![0xaf, 0x68, 0, 0, 0, 0]; // 256 pixels
+    cut.extend([7; 100]);
+    for workers in [0, 2] {
+        let shared = SharedDevice::new(device());
+        let mut dec = Decoder::new(&shared, workers, Arc::new(NoObserver));
+        dec.submit(&cut);
+        dec.discard_carry();
+        dec.submit(&mode_set(640, 480));
+        assert_eq!(dec.carry(), [], "{workers} workers");
+        let device = shared.lock();
+        assert_eq!((device.mode().width, device.mode().height, device.decode_errors()), (640, 480, 0), "{workers} workers");
+    }
 }
 
 /// A decompression table split across two transfers, the first holding only
