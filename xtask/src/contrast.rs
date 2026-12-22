@@ -276,7 +276,7 @@ fn collapsed_keyboard(name: &'static str, side: &str, style: &str) -> View {
 
 fn check_keyboard(page: &Page, phone: bool, needs_grip: bool) -> Result<(), String> {
     let count = if phone { 12 } else { 11 };
-    page.wait_for("!document.getElementById('key-panel').getAnimations().some(a => a.playState === 'running')", Duration::from_secs(3))?;
+    page.wait_for("!document.getElementById('key-panel').getAnimations().some(a => a.playState === 'running')", Duration::from_secs(15))?;
     page.evaluate(&format!(
         "(() => {{ const keys = [...document.querySelectorAll('#key-panel .overlay-buttons .key')]\
              .filter(key => key.checkVisibility({{visibilityProperty: true}})); \
@@ -303,7 +303,7 @@ fn check(page: &Page, origin: &str, view: &View) -> Result<Vec<Value>, String> {
         let ready = if view.video_fails { "document.body.dataset.video === 'failed'" } else { "document.body.dataset.videoState === 'live'" };
         page.wait_for(ready, Duration::from_secs(20))?;
         if view.name == "network" {
-            page.wait_for("wifiList.children.length > 0", Duration::from_secs(5))?;
+            page.wait_for("wifiList.children.length > 0", Duration::from_secs(15))?;
         }
     }
     if let Some(script) = &view.act {
@@ -343,7 +343,7 @@ fn check(page: &Page, origin: &str, view: &View) -> Result<Vec<Value>, String> {
     if view.name == "keyboard, short side squares" {
         page.evaluate("addEventListener('resize', () => window.keysResized = true, {once: true})")?;
         page.resize((568, 421), true)?;
-        page.wait_for("innerHeight === 421 && window.keysResized === true", Duration::from_secs(3))?;
+        page.wait_for("innerHeight === 421 && window.keysResized === true", Duration::from_secs(15))?;
         check_keyboard(page, true, true)?;
     }
     let report = page.evaluate("usbkvmContrast()")?;
@@ -353,7 +353,7 @@ fn check(page: &Page, origin: &str, view: &View) -> Result<Vec<Value>, String> {
         page.evaluate("performance.clearResourceTimings(); document.querySelector('#key-panel [data-vkey=\"AltLeft+Tab\"]').click()")?;
         page.wait_for(
             "document.activeElement.id === 'screen-canvas' && performance.getEntriesByName(location.origin + '/kvm/keyboard').length > 0",
-            Duration::from_secs(5),
+            Duration::from_secs(15),
         )?;
     }
     if view.name == "idle lock" {

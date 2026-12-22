@@ -35,6 +35,8 @@ The scripts that `cargo xtask deploy` runs on the Pi have tests of their own, wh
 cargo test -p xtask -- --ignored
 ```
 
+CI runs all of this, with the web UI's lints for WebAssembly, `cargo check` on Rust 1.89 and `cargo audit` (also weekly), and builds the Pi's binary.
+
 ## Install and deploy
 
 - Settings of your machine go in `.env` at the repository root (copy `.env.example`; Git ignores it), or in the environment, which takes precedence. `cargo xtask` reads it.
