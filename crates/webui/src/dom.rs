@@ -358,49 +358,6 @@ pub fn init_drop(drop: &HtmlElement) {
     });
 }
 
-/// Keeps `element` from scrolling for `delay` ms (typing on the phone keyboard scrolls the
-/// focused screen otherwise).
-pub fn lock_scroll_temporarily(element: &HtmlElement, delay: i32) {
-    struct Lock {
-        element: HtmlElement,
-        timeout: i32,
-        listener: Listener,
-    }
-    thread_local! {
-        static LOCKS: RefCell<Vec<Lock>> = const { RefCell::new(Vec::new()) };
-    }
-    LOCKS.with(|locks| {
-        let mut locks = locks.borrow_mut();
-        let index = match locks.iter().position(|l| l.element == *element) {
-            Some(i) => {
-                clear_timeout(locks[i].timeout);
-                i
-            }
-            None => {
-                let (left, top) = (element.scroll_left(), element.scroll_top());
-                let target = element.clone();
-                let listener = listener(element, "scroll", Opts::default(), move |_: Event| {
-                    if target.scroll_left() != left || target.scroll_top() != top {
-                        target.set_scroll_left(left);
-                        target.set_scroll_top(top);
-                    }
-                });
-                locks.push(Lock { element: element.clone(), timeout: 0, listener });
-                locks.len() - 1
-            }
-        };
-        let element = element.clone();
-        locks[index].timeout = set_timeout(delay, move || {
-            LOCKS.with(|locks| {
-                let mut locks = locks.borrow_mut();
-                if let Some(i) = locks.iter().position(|l| l.element == element) {
-                    locks.remove(i).listener.remove();
-                }
-            });
-        });
-    });
-}
-
 /// Calls the method `name` of `target` with `args`, when `target` has it.
 pub fn call_method(target: &JsValue, name: &str, args: &[JsValue]) -> Result<JsValue, JsValue> {
     let method: Function = Reflect::get(target, &name.into())?.dyn_into()?;

@@ -18,6 +18,8 @@ pub struct Req<'a> {
     pub json: Option<String>,
     pub signal: Option<&'a AbortSignal>,
     pub no_store: bool,
+    /// Sent to the end even if the page goes meanwhile.
+    pub keepalive: bool,
 }
 
 /// A request to the server, marked with `UsbKVM-Web` so a 401 comes without a Basic
@@ -48,6 +50,9 @@ pub async fn fetch(url: &str, req: Req<'_>) -> Res<Response> {
     }
     if req.no_store {
         init.set_cache(RequestCache::NoStore);
+    }
+    if req.keepalive {
+        let _ = js_sys::Reflect::set(&init, &"keepalive".into(), &true.into());
     }
     let response: Response = JsFuture::from(window().fetch_with_str_and_init(url, &init)).await.map_err(|e| error_message(&e))?.unchecked_into();
     if response.status() == 401 && !lock_screen {

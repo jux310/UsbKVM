@@ -11,7 +11,7 @@ use js_sys::Date;
 use web_sys::{Event, HtmlSelectElement};
 
 use crate::dom::{CAPTURE_PASSIVE, Opts, clear_timeout, console_error, document, on, set_timeout, spawn, window};
-use crate::key_queue::LocalFuture;
+use crate::input_queue::LocalFuture;
 use crate::settings;
 
 /// `localStorage`: the time of the last input in any tab of this browser (ms since the epoch).

@@ -895,6 +895,21 @@
 				cursor: pointer;
 			}
 
+			/* Focused while the phone keyboard is open. At 16px or more iPhones do not zoom in on it. */
+			.phone-keyboard {
+				position: fixed;
+				top: 0;
+				left: 0;
+				width: 1px;
+				height: 1px;
+				padding: 0;
+				border: 0;
+				font-size: 16px;
+				resize: none;
+				opacity: 0;
+				pointer-events: none;
+			}
+
 			.pointer-hidden:focus,
 			.pointer-relative:focus {
 				cursor: none !important;
@@ -2190,6 +2205,7 @@
 		<main>
 			<div id="screen-frame" class="screen-container">
 				<canvas id="screen-canvas" class="screen" aria-label="Remote screen" tabindex="-1" width="1920" height="1080"></canvas>
+				<textarea id="phoneKeyboard" class="phone-keyboard" aria-label="Type on the remote computer" tabindex="-1" autocomplete="off" autocapitalize="off" autocorrect="off" spellcheck="false"></textarea>
 				<div id="key-panel-area" class="overlay-area squares left">
 					<div id="key-panel" class="overlay">
 						<div class="overlay-buttons">

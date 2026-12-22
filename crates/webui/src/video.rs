@@ -15,7 +15,7 @@ use web_sys::{ReadableStream, ReadableStreamDefaultReader, Response};
 
 use crate::dom::{error_message, ignore};
 use crate::http::Res;
-use crate::key_queue::LocalFuture;
+use crate::input_queue::LocalFuture;
 
 /// Callbacks of a stream.
 pub struct Hooks {
