@@ -26,6 +26,11 @@ struct Setup {
     /// The Pi joined a network: the setup network goes off, and failed status requests
     /// leave this message alone.
     done: std::cell::Cell<bool>,
+    /// The result says why the server refused the network, which the status does not know:
+    /// it stays until another try or pick.
+    refused: std::cell::Cell<bool>,
+    /// The kind, title and detail in the result box while it shows.
+    shown: RefCell<Option<[String; 3]>>,
 }
 
 thread_local! {
@@ -41,6 +46,8 @@ thread_local! {
         connect_button: by_id("setupConnectButton"),
         seen: RefCell::new(Vec::new()),
         done: std::cell::Cell::new(false),
+        refused: std::cell::Cell::new(false),
+        shown: RefCell::new(None),
     }));
 }
 
@@ -143,6 +150,9 @@ fn show_networks() {
 /// Shows the form for a network of the list, or for one typed by hand (`None`).
 fn pick(network: Option<&WifiVisible>) {
     let s = setup();
+    if s.refused.replace(false) {
+        hide_result();
+    }
     toggle_class(&s.form, "hidden", false);
     s.ssid_input.set_value(network.map_or("", |n| n.ssid.as_str()));
     s.ssid_input.set_read_only(network.is_some());
@@ -175,9 +185,11 @@ async fn connect() {
         return;
     }
     s.connect_button.set_disabled(true);
+    s.refused.set(false);
     match api::add_wifi(ssid, s.password_input.value()).await {
         Ok(status) => show_status(&status),
         Err(e) => {
+            s.refused.set(true);
             show_result("error", &format!("Could not save the network: {e}"), None);
             s.connect_button.set_disabled(false);
         }
@@ -223,19 +235,34 @@ fn show_status(status: &WifiNetworksResponse) {
         toggle_class(&by_id::<HtmlElement>("setupPicker"), "hidden", false);
     }
     if let Some(ssid) = &status.joining {
+        s.refused.set(false);
         show_result("busy", &format!("Trying {ssid}..."), Some("This takes up to a minute. The setup network may drop for a moment; stay on it."));
         s.connect_button.set_disabled(true);
+    } else if s.refused.get() {
+        s.connect_button.set_disabled(false);
     } else if let Some(error) = &status.join_error {
         show_result("error", error, Some("Check the password and try again."));
         s.connect_button.set_disabled(false);
     } else {
-        toggle_class(&s.result, "hidden", true);
+        hide_result();
         s.connect_button.set_disabled(false);
     }
 }
 
+fn hide_result() {
+    let s = setup();
+    s.shown.take();
+    toggle_class(&s.result, "hidden", true);
+}
+
 fn show_result(kind: &str, title: &str, detail: Option<&str>) {
-    let result = &setup().result;
+    let s = setup();
+    // Each status says it again: a screen reader would too if the text were written anew.
+    let content = [kind, title, detail.unwrap_or_default()].map(str::to_owned);
+    if s.shown.replace(Some(content.clone())) == Some(content) {
+        return;
+    }
+    let result = &s.result;
     result.set_class_name(&format!("setup-result setup-result-{kind}"));
     result.set_text_content(None);
     let heading: HtmlElement = element("div", "setup-result-title");

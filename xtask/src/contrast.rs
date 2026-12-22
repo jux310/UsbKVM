@@ -2,11 +2,14 @@
 //! (`crates/webui/src/probe.rs`) into `target/contrast`, serves it with a mock of the
 //! `/kvm/*` API, opens each view and state in headless Chrome and fails when a text is under
 //! 4.5:1 (3:1 when large) or a field, select or switch is under 3:1 against what surrounds it.
+//! Then it checks how the page behaves when streams end, tabs hide or requests fail
+//! (`behavior.rs`).
 //! `--dist DIR` checks an already built web UI with the probe instead.
 //! `--screenshots DIR` also saves the desktop, phone and settings views as PNGs.
 //!
 //! Chrome: `CHROME`, else Google Chrome or Chromium where they usually are.
 
+mod behavior;
 mod chrome;
 mod mock;
 
@@ -346,6 +349,17 @@ fn check(page: &Page, origin: &str, view: &View) -> Result<Vec<Value>, String> {
         page.wait_for("innerHeight === 421 && window.keysResized === true", Duration::from_secs(15))?;
         check_keyboard(page, true, true)?;
     }
+    if view.name == "phone, settings" {
+        for width in [320, 360, 375, 390, 393, 412, 430] {
+            page.resize((width, 844), true)?;
+            page.wait_for(&format!("innerWidth === {width}"), Duration::from_secs(3))?;
+            page.evaluate(
+                "for (const b of document.querySelectorAll('[data-settings-section]')) { const r = b.getBoundingClientRect(); \
+                   if (r.left < 0 || r.right > innerWidth || !b.contains(document.elementFromPoint(r.x + r.width / 2, r.y + r.height / 2))) \
+                     throw Error(b.textContent + ' is out of sight at ' + innerWidth + 'px'); }",
+            )?;
+        }
+    }
     let report = page.evaluate("usbkvmContrast()")?;
     let report = report.as_str().ok_or("the page has no contrast probe: build it with cargo xtask web --features contrast-probe")?;
     let failures = serde_json::from_str(report).map_err(|e| format!("probe report: {e}"))?;
@@ -459,6 +473,7 @@ pub fn run(args: &[String]) -> Res<()> {
     if failures > 0 {
         return Err(format!("{failures} contrast failures"));
     }
-    println!("contrast and layout ok in {} views in light and dark", views.len());
+    let behaviors = behavior::check_all(&browser, &origin, &state)?;
+    println!("contrast and layout ok in {} views in light and dark, and {behaviors} behaviors", views.len());
     Ok(())
 }

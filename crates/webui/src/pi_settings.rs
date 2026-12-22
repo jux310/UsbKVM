@@ -8,7 +8,7 @@ use wasm_bindgen::JsCast;
 use web_sys::{Event, HtmlButtonElement, HtmlDivElement, HtmlElement, HtmlInputElement, HtmlSpanElement, HtmlUListElement};
 
 use crate::api;
-use crate::dom::{Opts, by_id, confirm, document, on, on_async_click, spawn, toggle_class};
+use crate::dom::{Opts, by_id, confirm, document, has_class, on, on_async_click, spawn, toggle_class};
 use crate::notice;
 
 struct PiSettings {
@@ -27,6 +27,7 @@ struct PiSettings {
     remove_password_button: HtmlButtonElement,
     logout_button: HtmlButtonElement,
     wifi_loaded: Cell<bool>,
+    wifi_scanning: Cell<bool>,
 }
 
 thread_local! {
@@ -46,6 +47,7 @@ thread_local! {
         remove_password_button: by_id("removePasswordButton"),
         logout_button: by_id("logoutButton"),
         wifi_loaded: Cell::new(false),
+        wifi_scanning: Cell::new(false),
     }));
 }
 
@@ -58,20 +60,7 @@ pub fn on_info(info: &KvmInfoResponse) {
     let p = pi();
     toggle_class(&p.wifi_form, "hidden", !info.wifi_available);
     toggle_class(&p.wifi_unavailable, "hidden", info.wifi_available);
-    if info.wifi_available && !p.wifi_loaded.get() {
-        p.wifi_loaded.set(true);
-        spawn(async {
-            // The networks in range, offered as names in the add form.
-            if let Ok(scan) = api::wifi_scan().await {
-                let list: HtmlElement = by_id("wifiNearby");
-                list.set_text_content(None);
-                for network in scan.networks.iter().filter(|n| !n.saved) {
-                    let option: web_sys::HtmlOptionElement = element("option");
-                    option.set_value(&network.ssid);
-                    let _ = list.append_child(&option);
-                }
-            }
-        });
+    if info.wifi_available && !p.wifi_loaded.replace(true) {
         spawn(async {
             match api::wifi_networks().await {
                 Ok(networks) => {
@@ -95,6 +84,32 @@ pub fn on_info(info: &KvmInfoResponse) {
     p.set_password_button.set_text_content(Some(if info.password_set { "Change password" } else { "Set password" }));
     toggle_class(&p.remove_password_button, "hidden", !info.password_set);
     toggle_class(&p.logout_button, "hidden", !info.password_set);
+}
+
+/// Settings > Network opened: reads the saved networks again, and scans for those in range,
+/// offered as names in the add form. Only then, because the Pi's radio leaves its channel to
+/// scan, which the video and the input also use.
+pub fn on_network_opened() {
+    let p = pi();
+    if has_class(&p.wifi_form, "hidden") || p.wifi_scanning.replace(true) {
+        return;
+    }
+    spawn(async {
+        match api::wifi_networks().await {
+            Ok(networks) => show_networks(&networks),
+            Err(e) => notice::show(&format!("Could not read the Wi-Fi networks: {e}")),
+        }
+        if let Ok(scan) = api::wifi_scan().await {
+            let list: HtmlElement = by_id("wifiNearby");
+            list.set_text_content(None);
+            for network in scan.networks.iter().filter(|n| !n.saved) {
+                let option: web_sys::HtmlOptionElement = element("option");
+                option.set_value(&network.ssid);
+                let _ = list.append_child(&option);
+            }
+        }
+        pi().wifi_scanning.set(false);
+    });
 }
 
 fn element<T: JsCast>(tag: &str) -> T {

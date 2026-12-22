@@ -82,9 +82,7 @@ impl Overlay {
                 *dragover = Some(listener(&window(), "dragover", CAPTURE_PASSIVE, |event: DragEvent| overlay().update_offset(&event)));
             }
         } else {
-            if let Some(l) = self.dragover.borrow_mut().take() {
-                l.remove();
-            }
+            self.dragover.take();
             settings::set(OFFSET_SETTING, settings::number(self.offset.get()));
         }
     }

@@ -206,8 +206,9 @@ pub async fn set_password(password: Option<String>) -> Res<KvmInfoResponse> {
 
 /// Long-polls `/kvm/events` until a request fails. The first request creates a queue; later
 /// ones return the queued events (or 204 after the server's polling timeout). `on_new_queue`
-/// runs when a queue is created: events before it were missed.
-pub async fn poll_events(queue_id: &RefCell<Option<String>>, on_event: impl Fn(Event), on_new_queue: impl AsyncFn()) -> Res<()> {
+/// reads the current state when a queue is created: events before it were missed. If it fails,
+/// the queue is not kept, so the next call makes another one and reads the state again.
+pub async fn poll_events(queue_id: &RefCell<Option<String>>, on_event: impl Fn(Event), on_new_queue: impl AsyncFn() -> Res<()>) -> Res<()> {
     loop {
         let id = queue_id.borrow().clone();
         let url = format!("/kvm/events{}", id.map(|id| query(&[("queueId", id)])).unwrap_or_default());
@@ -231,8 +232,8 @@ pub async fn poll_events(queue_id: &RefCell<Option<String>>, on_event: impl Fn(E
                 if created.queue_id.is_empty() {
                     return Err("Received invalid queue ID".into());
                 }
+                on_new_queue().await?;
                 *queue_id.borrow_mut() = Some(created.queue_id);
-                on_new_queue().await;
             }
         }
     }
