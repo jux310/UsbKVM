@@ -79,7 +79,7 @@ For other MCP clients, use the same command and environment in their server conf
 - Use an `https://` URL. A device with the default unit redirects `http://` to HTTPS, and the password is not sent again after that redirect, so a configuration from before HTTPS needs its URL updated (and `USBKVM_INSECURE=1` for the self-signed certificate).
 
 - Without a password (set from the web UI's Settings) anyone who can reach the device can control the attached computer; with one, the MCP server needs it in `USBKVM_PASSWORD`.
-- Text is typed with the host's keyboard layout, set on the device with `--keyboard-layout` (`info` shows it). Characters the layout cannot type (emoji, for example) are rejected. If Caps Lock is on, letters are sent with the opposite Shift state so the text still comes out as written.
+- Text is typed with the host's keyboard layout, set on the device with `--keyboard-layout` (`info` shows it). Characters the layout cannot type (emoji, for example) are rejected. If Caps Lock is on, the keys it changes on that layout (also digits, symbols and AltGr letters on some) are sent with the opposite Shift state, so the text still comes out as written.
 - Text goes to the window that has focus: click the field first, in the same `act` batch.
 - Mouse actions need the absolute mouse, which is the default pointer mode. If the web UI switched to the relative mouse, the API answers with an error instead of switching the USB device back by itself.
 - If an input call fails after it was sent (a dropped connection), the input may have reached the computer; the error says so. Take a screenshot before retrying. Failed screenshots and waits are retried once.

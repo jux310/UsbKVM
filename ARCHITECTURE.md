@@ -17,7 +17,7 @@ arm64 binary from `cargo xtask build-pi`) and `target/contrast`.
 
 | Crate | Path | Contents |
 |-|-|-|
-| `usbkvm-api` | `crates/usbkvm-api` | The request and response bodies of `/kvm/*` and `/api/agent/v1/*` (serde) and the JSON writer of the responses; used by the daemon and the web UI. |
+| `usbkvm-api` | `crates/usbkvm-api` | The request and response bodies of `/kvm/*` and `/api/agent/v1/*` (serde), the JSON writer of the responses, and the Caps Lock rule of the keyboard layouts (which keys each Windows layout applies it to); used by the daemon and the web UI. |
 | `dldecode` | `crates/dldecode` | Comp16/Comp8 nibble decoder (NEON stores) and the parallel transfer decoder `par`: workers decode whole transfers ahead, one commit thread applies them in order. |
 | `displaylink` | `crates/displaylink` | The DisplayLink device model: registers, 16 MiB framebuffer with slack, every command, decompression tables, frame syncs, dirty map, extracting the RGB565 frame, EDID builder, vendor descriptor, answers to vendor control requests, sequential and parallel decoder drivers. Pure logic, no I/O, builds and tests on macOS. |
 | `usbg` | `crates/usbg` | ConfigFS gadget (device, strings, config, FunctionFS and HID functions), UDC bind/unbind and state, FunctionFS ep0 (descriptors, strings, event loop, control requests through a callback trait), bulk OUT reads with Linux AIO keeping N reads queued at all times, HID report writers and the keyboard LED reader. Linux only (cfg), with the pure parts testable anywhere. |

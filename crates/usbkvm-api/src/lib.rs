@@ -1,6 +1,11 @@
 //! Request and response bodies of `/kvm/*` (camelCase) and `/api/agent/v1/*` (snake_case),
 //! serialized by [`to_json_bytes`]. Shared by the daemon (`crates/usbkvm`) and the web UI
-//! (`crates/webui`, WebAssembly), so both build against the same types.
+//! (`crates/webui`, WebAssembly), so both build against the same types. Also the Caps Lock
+//! rule of the keyboard layouts ([`undo_caps_lock`]), which both type text with.
+
+mod caps_lock;
+
+pub use caps_lock::undo_caps_lock;
 
 use serde::{Deserialize, Deserializer, Serialize};
 
