@@ -277,7 +277,8 @@ Startup order (`main` and `run_until`): recording from `USBKVM_DL_RECORD`, SIGUS
 create), listeners bound, `Gadget::configure`, statistics logger, `Gadget::start`,
 receive loop thread (an error, a panic or an unexpected return ends the process with `abort`), `--attach` binds the UDC
 after 1 s, control loop until it returns or SIGTERM/SIGINT; on stop the USB control loop unbinds the
-UDC while it still reads ep0 events, then the process exits.
+UDC while it still reads ep0 events, then the process exits (with a capture running, once its
+queue is on the disk, 10 s at most).
 
 Web assets: `build.rs` embeds `target/web` (build it first with `cargo xtask web`; the build
 fails with that hint otherwise), served at their relative paths (`kvm/viewer.html`), text
@@ -345,7 +346,8 @@ pub trait TransferSink { fn process(&mut self, transfer: &[u8]); } // replay fee
 
 The gadget reports back through `app::Hooks`: `usb_state(UdcState)` on every FunctionFS
 state change (publishes `usb/state` when attached-ness changes; on `Configured` it also
-releases input left held after a HID report timed out, which every keyboard or mouse batch
+releases input left held after a HID report timed out or found the host gone (a bus reset, no
+device node), which every keyboard or mouse batch
 also does first: a host in S3 keeps USB configured), `keyboard_leds(u8)` for
 each LED report read from `bkb`, and `record(&[u8])` for each bulk transfer. The server
 keeps the HID report state and builds the reports (boot keyboard 8 bytes, boot mouse 4,
@@ -353,15 +355,19 @@ absolute mouse report 1 of 6 bytes and wheel report 2), so `HidDevice` only writ
 The absolute mouse spans the host's desktop, which Windows maps to its main display: with a
 duplicated desktop of another shape (4:3 on the 16:9 screen) the frame has black bars, and
 `HidController::content_area` finds the area between them (at most every 250 ms for a
-changing frame), so positions in screen pixels land where they are on screen.
+changing frame, on a blocking thread while pointer moves use the last area, up to 1 s old),
+so positions in screen pixels land where they are on screen. A position is sent as the middle
+of its pixel, `(2 * p + 1) * 32767 / (2 * size)`: hosts truncate when they map it back, so a
+pixel's edge would land on the pixel before it.
 
 `mirror::supervise` (started by `run_until`) keeps the host's main screen on UsbKVM. While
 the UDC is configured, the display enabled, the absolute mouse active and the host's
 DisplayLink driver is Windows' (`Usb::host_driver`: EDID reads at `wIndex` 0x10a1 or the
 second encryption key, which Linux's `udl` and `udlfb` never use; reset when the host
 unbinds the function, so not known after a restart in place until the host reads the EDID
-again), it waits 8 s after the display is enabled or resized, until the frame has been still for a second (a screen saver or a
-video would change the screen near the points anyway), then moves the
+again), it asks for the screen to be published every second (with no viewer nobody else does), waits 8 s after the display is enabled or resized, until the frame has been still for a second (a screen saver or a
+video would change the screen near the points anyway) and until no agent batch runs and no key
+or button is held, then moves the
 pointer to two points of the desktop's area and looks for the cursor there. A probe after
 which more than a quarter of the screen changed (a screen saver ending at the move) tells
 nothing and is repeated 8 s later, at most ten times. When the cursor does not show, Windows

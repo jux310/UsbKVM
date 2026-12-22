@@ -252,7 +252,7 @@ async fn actions_run_with_screenshot_after() {
     assert_eq!(keys.last().unwrap(), &vec![0; 8]);
     // Click at screenshot (64, 48) / scale 2 = screen (32, 24).
     let mouse = s.hid.take(HidFunction::AbsoluteMouse);
-    assert_eq!(mouse[0], vec![1, 0, 0xFF, 0x3F, 0xFF, 0x3F]);
+    assert_eq!(mouse[0], vec![1, 0, 0xFF, 0x40, 0x54, 0x41]);
     assert_eq!(mouse[1][1], 1);
     assert_eq!(mouse[2][1], 0);
 

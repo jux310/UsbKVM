@@ -1,18 +1,22 @@
-//! The check that keeps the host's main screen on UsbKVM (`usbkvm::mirror`), on the fakes.
+//! The check that keeps the host's main screen on UsbKVM (`usbkvm::mirror`), on the fakes and
+//! on the real pipeline with nobody watching.
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use usbkvm::app::{App, Config, Parts};
-use usbkvm::backend::{HidFunction, HostDriver, Rect};
+use usbkvm::backend::{HidFunction, HostDriver, Rect, Screen, UdcState};
 use usbkvm::fake::{FakeHid, FakeScreen, FakeStats, FakeUsb, FakeVideo};
-use usbkvm::mirror::{self, Timing};
+use usbkvm::hid::{KeyScan, PointerEvent, buttons};
+use usbkvm::mirror::{self, Probe, Timing};
+use usbkvm::pipeline::{Decoder, Pipeline};
 
 const WINDOWS: HostDriver = HostDriver { edid_index: Some(0x10a1), key: Some(1) };
 
-struct Host {
+struct Host<S = FakeScreen> {
     app: Arc<App>,
-    screen: Arc<FakeScreen>,
+    screen: Arc<S>,
     hid: Arc<FakeHid>,
     usb: Arc<FakeUsb>,
 }
@@ -44,7 +48,7 @@ fn timing() -> Timing {
 
 /// Runs the check until the host got what `done` wants (at most 20 s), then a little longer
 /// so that anything more would show, and returns the keyboard and absolute mouse reports.
-async fn run(host: &Host, done: impl Fn(&[Vec<u8>], &[Vec<u8>]) -> bool) -> (Vec<Vec<u8>>, Vec<Vec<u8>>) {
+async fn run<S>(host: &Host<S>, done: impl Fn(&[Vec<u8>], &[Vec<u8>]) -> bool) -> (Vec<Vec<u8>>, Vec<Vec<u8>>) {
     let task = tokio::spawn(mirror::supervise(host.app.clone(), timing()));
     let (mut keyboard, mut pointer) = (Vec::new(), Vec::new());
     let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
@@ -61,9 +65,19 @@ async fn run(host: &Host, done: impl Fn(&[Vec<u8>], &[Vec<u8>]) -> bool) -> (Vec
 }
 
 /// Runs the check for many times its settle time, for hosts that should get nothing.
-async fn run_idle(host: &Host) -> (Vec<Vec<u8>>, Vec<Vec<u8>>) {
-    let task = tokio::spawn(mirror::supervise(host.app.clone(), timing()));
-    tokio::time::sleep(Duration::from_millis(500)).await;
+async fn run_idle<S>(host: &Host<S>) -> (Vec<Vec<u8>>, Vec<Vec<u8>>) {
+    run_for(host, timing(), Duration::from_millis(500)).await
+}
+
+/// [`run_idle`] for a screen that never stops changing: the still time asked for is far longer
+/// than a busy machine holds up the next change.
+async fn run_moving<S>(host: &Host<S>) -> (Vec<Vec<u8>>, Vec<Vec<u8>>) {
+    run_for(host, Timing { quiet: Duration::from_millis(400), ..timing() }, Duration::from_millis(800)).await
+}
+
+async fn run_for<S>(host: &Host<S>, timing: Timing, duration: Duration) -> (Vec<Vec<u8>>, Vec<Vec<u8>>) {
+    let task = tokio::spawn(mirror::supervise(host.app.clone(), timing));
+    tokio::time::sleep(duration).await;
     task.abort();
     (host.hid.take(HidFunction::Keyboard), host.hid.take(HidFunction::AbsoluteMouse))
 }
@@ -164,7 +178,7 @@ async fn a_moving_screen_is_not_probed() {
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
     });
-    let (keyboard, pointer) = run_idle(&host).await;
+    let (keyboard, pointer) = run_moving(&host).await;
     animation.abort();
     assert!(keyboard.is_empty() && pointer.is_empty());
 }
@@ -200,4 +214,137 @@ async fn other_drivers_and_a_disabled_display_are_left_alone() {
     off.usb.set_display_enabled(false);
     let (keyboard, pointer) = run_idle(&off).await;
     assert!(keyboard.is_empty() && pointer.is_empty());
+}
+
+#[tokio::test]
+async fn an_agent_batch_puts_the_check_off_until_it_ends() {
+    let host = host(false, WINDOWS);
+    let batch = host.app.agent_lock.clone().lock_owned().await;
+    let task = tokio::spawn(mirror::supervise(host.app.clone(), timing()));
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    // The host goes away during the batch: what the check saw before it no longer holds.
+    host.usb.set_display_enabled(false);
+    host.usb.set_state(UdcState::NotAttached);
+    drop(batch);
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    task.abort();
+    let (keyboard, pointer) = (host.hid.take(HidFunction::Keyboard), host.hid.take(HidFunction::AbsoluteMouse));
+    assert!(keyboard.is_empty() && pointer.is_empty(), "{keyboard:?} {pointer:?}");
+}
+
+#[tokio::test]
+async fn a_held_button_or_key_puts_the_check_off_until_its_release() {
+    let host = host(true, WINDOWS);
+    let hid = &host.app.hid;
+    assert!(hid.send_absolute_mouse(&[PointerEvent::new(buttons::LEFT, 0, Some((10, 10)), 0, 0)], false, false).await.sent());
+    host.hid.take(HidFunction::AbsoluteMouse);
+    let (_, pointer) = run_idle(&host).await;
+    assert!(pointer.is_empty(), "dragged: {pointer:?}");
+
+    assert!(hid.send_keyboard(&[KeyScan::new(0xE1, true)], false).await);
+    assert!(hid.send_absolute_mouse(&[PointerEvent::new(0, buttons::LEFT, None, 0, 0)], false, false).await.sent());
+    host.hid.take(HidFunction::AbsoluteMouse);
+    let (_, pointer) = run_idle(&host).await;
+    assert!(pointer.is_empty(), "moved with Shift down: {pointer:?}");
+
+    assert!(hid.send_keyboard(&[KeyScan::new(0xE1, false)], false).await);
+    let (_, pointer) = run(&host, |_, pointer| pointer.len() >= 2).await;
+    assert_eq!(pointer.len(), 2);
+}
+
+#[tokio::test]
+async fn a_pointer_left_at_a_probe_point_still_shows() {
+    let host = host(true, WINDOWS);
+    for point in [(80, 45), (240, 135)] {
+        assert!(host.app.hid.send_absolute_mouse(&[PointerEvent::new(0, 0, Some(point), 0, 0)], false, false).await.sent());
+        assert_eq!(mirror::probe(&host.app, timing()).await, Probe::Shown, "{point:?}");
+        assert_eq!(mirror::probe(&host.app, timing()).await, Probe::Shown, "{point:?}, again");
+    }
+}
+
+/// The mode of the hosts below, not the size the frame store starts with.
+const WIDTH: u32 = 640;
+const HEIGHT: u32 = 360;
+
+/// One DisplayLink transfer: the mode, every line filled with its color, a frame sync.
+fn frame(color: impl Fn(u32) -> u16) -> Vec<u8> {
+    let mut t = Vec::new();
+    let mut register = |address: u8, value: u32| t.extend([0xaf, 0x20, address, value as u8]);
+    register(0xff, 0);
+    for (address, value) in [(0x0f, WIDTH >> 8), (0x10, WIDTH), (0x17, HEIGHT >> 8), (0x18, HEIGHT)] {
+        register(address, value);
+    }
+    // The plane at 0, lines as long as the mode.
+    for address in 0x20..0x26 {
+        register(address, 0);
+    }
+    for y in 0..HEIGHT {
+        for x in (0..WIDTH).step_by(128) {
+            // Fill16: target, total, then one run.
+            let target = (y * WIDTH + x) * 2;
+            t.extend([0xaf, 0x69, (target >> 16) as u8, (target >> 8) as u8, target as u8, 128, 128]);
+            t.extend(color(y).to_be_bytes());
+        }
+    }
+    t.extend([0xaf, 0x20, 0xff, 1]);
+    t
+}
+
+/// A Windows host that extends its desktop, on the real decoder and publisher, which publishes
+/// only when something asks: nobody watches.
+fn unwatched_host() -> (Host<Pipeline>, Decoder) {
+    let pipeline = Pipeline::new(&usbkvm::parse_options(&["-l", "127.0.0.1:0"]).unwrap());
+    let hid = Arc::new(FakeHid::new());
+    let usb = Arc::new(FakeUsb::configured());
+    usb.set_host_driver(WINDOWS);
+    let parts = Parts { screen: pipeline.clone(), video: pipeline.clone(), hid: hid.clone(), usb: usb.clone(), stats: pipeline.clone() };
+    let decoder = pipeline.decoder();
+    (Host { app: App::new(Config::default(), parts), screen: pipeline, hid, usb }, decoder)
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_unwatched_moving_screen_is_not_probed() {
+    let (host, mut decoder) = unwatched_host();
+    let stop = Arc::new(AtomicBool::new(false));
+    let animation = std::thread::spawn({
+        let (stop, counters) = (stop.clone(), host.screen.counters.clone());
+        move || {
+            for i in 0u16.. {
+                if stop.load(Ordering::SeqCst) {
+                    break;
+                }
+                decoder.submit(&frame(|y| i ^ y as u16), &counters);
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        }
+    });
+    let (keyboard, pointer) = run_moving(&host).await;
+    stop.store(true, Ordering::SeqCst);
+    animation.join().unwrap();
+    assert!(keyboard.is_empty() && pointer.is_empty(), "{} keyboard and {} pointer reports", keyboard.len(), pointer.len());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_unwatched_desktop_is_not_taken_for_the_lock_screen() {
+    let (host, mut decoder) = unwatched_host();
+    decoder.submit(&frame(|_| 0x8410), &host.screen.counters);
+    decoder.flush();
+    let (keyboard, _) = run(&host, |keyboard, _| win_p_presses(keyboard) == 3).await;
+    // Win+P at once (Ctrl first is for a black frame), and more than one try.
+    assert_eq!(keyboard[0], [0x08, 0, 0, 0, 0, 0, 0, 0]);
+    assert_eq!(win_p_presses(&keyboard), 3);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_unwatched_lock_screen_after_a_watched_desktop_gets_ctrl_and_one_switch() {
+    let (host, mut decoder) = unwatched_host();
+    decoder.submit(&frame(|_| 0x8410), &host.screen.counters);
+    decoder.flush();
+    host.app.flush_frame().await;
+    assert_eq!(host.screen.size(), (WIDTH, HEIGHT));
+    decoder.submit(&frame(|_| 0), &host.screen.counters);
+    decoder.flush();
+    let (keyboard, _) = run(&host, |keyboard, _| win_p_presses(keyboard) == 1).await;
+    assert_eq!(keyboard[0], [0x01, 0, 0, 0, 0, 0, 0, 0]);
+    assert_eq!(win_p_presses(&keyboard), 1);
 }
