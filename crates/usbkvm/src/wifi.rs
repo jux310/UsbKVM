@@ -774,7 +774,9 @@ impl Wifi {
 async fn run_program(program: &Path, timeout: Duration, args: &[&str]) -> Result<String, WifiError> {
     let name = program.file_name().map_or_else(|| program.display().to_string(), |n| n.to_string_lossy().into_owned());
     let mut command = tokio::process::Command::new(program);
-    command.args(args).env("LC_ALL", "C").stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).kill_on_drop(true);
+    // English messages (see `join_failure`), but UTF-8: in the C locale nmcli prints `?` for
+    // every other character of a network name.
+    command.args(args).env("LC_ALL", "C.UTF-8").stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).kill_on_drop(true);
     let child = {
         let _spawning = crate::SPAWN_LOCK.read().unwrap_or_else(|e| e.into_inner());
         command.spawn()
@@ -883,10 +885,12 @@ mod tests {
     const FAKE_NMCLI: &str = r#"#!/bin/sh
 d=$(dirname "$0")
 echo "$*" >> "$d/calls"
+# In an ASCII locale nmcli prints `?` for anything else.
+in_locale() { case "$LC_ALL" in *UTF-8) cat ;; *) LC_ALL=C tr '\200-\377' '?' ;; esac; }
 case "$*" in
 "-t -f NAME,UUID,TYPE,STATE connection show") cat "$d/list" ;;
 "-t -f connection.uuid,802-11-wireless.ssid connection show uuid "*) shift 5
-  while [ $# -gt 0 ]; do echo "connection.uuid:$2"; echo "802-11-wireless.ssid:$(grep "^$2 " "$d/ssids" | cut -d' ' -f2-)"; echo; shift 2; done ;;
+  while [ $# -gt 0 ]; do echo "connection.uuid:$2"; echo "802-11-wireless.ssid:$(grep "^$2 " "$d/ssids" | cut -d' ' -f2- | in_locale)"; echo; shift 2; done ;;
 "-t -f DEVICE,TYPE,STATE,CONNECTION device") [ -f "$d/uap0" ] && cat "$d/apdev"; cat "$d/device" ;;
 "-t -f DEVICE device") cut -d: -f1 "$d/device"; [ -f "$d/uap0" ] && echo uap0 ;;
 "connection delete id usbkvm-setup") exit 10 ;;
@@ -1141,6 +1145,17 @@ esac
         wifi.add("Home", "12345678", true).await.unwrap();
         assert_eq!(wifi.response(vec![]).joining.as_deref(), Some("Home"));
         assert_eq!(*locked(&wifi.replacing), ["u0"]);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn network_names_keep_their_accents() {
+        let dir = fake_tools("accents", &[("list", ""), ("ssids", "")]);
+        let wifi = Wifi::with_timing(dir.join("nmcli"), Some(SetupAp { ssid: "UsbKVM".into(), password: String::new() }), quick());
+        wifi.ap_on.store(true, Ordering::Relaxed);
+        assert_eq!(wifi.add("Café", "12345678", true).await.unwrap()[0].ssid, "Café");
+        assert_eq!(wifi.response(vec![]).joining.as_deref(), Some("Café"), "the supervisor tries it");
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }
