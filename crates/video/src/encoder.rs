@@ -248,5 +248,11 @@ mod tests {
             let db = psnr(&px, 64, 64, &out);
             assert!(db > 34.0, "{subsampling:?}: {db:.1} dB, {length} bytes");
         }
+
+        // Except in a gray stream: they would be the only colour in it.
+        let mut e = JpegFrameEncoder::new(EncoderSettings { subsampling: Subsampling::Gray, ..EncoderSettings::default() }).unwrap();
+        let mut out = Vec::new();
+        e.encode(&px, 64, 64, 64, &mut out).unwrap();
+        assert_eq!(Decompressor::new().unwrap().header(&out).unwrap().subsampling, Some(Subsampling::Gray));
     }
 }

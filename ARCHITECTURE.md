@@ -383,7 +383,9 @@ Only an explicit mouse type change (a `/kvm/pointer` reset, what the web UI's me
 with `--allow-replug` may switch the mouse function; any other mouse batch for the other
 function gets `PointerResult::SwitchRefused` with nothing sent, and `/kvm/usb/detach` needs
 the flag too, so neither a stale tab nor the agent API's cleanup can re-plug the device.
-Agent batches hold `agent_lock` until their response is built. Agent screenshots copy the region as RGB565 under the
+Agent batches hold `agent_lock` until their response is built, or, when their client leaves,
+until what they pressed is released. A report being written then still goes out: its thread
+keeps the report state locked until it ends (at most 1 s), so the release comes after it. Agent screenshots copy the region as RGB565 under the
 frame lock, then downscale and convert it row by row on one blocking job that holds the
 capture permit until the encode ends.
 `--replay` uses `replay::ReplayGadget` with `pipeline::DecoderSink`: the recording
@@ -405,9 +407,9 @@ answered from copies taken at start, without the device lock the decoder holds; 
 requests go to `displaylink::Device::control` (OUT data read first; unknown encryption
 keys logged); unhandled ones get the FunctionFS default (ZLP or status stage). Mouse
 switching rebinds whenever the gadget was bound, also after a failed relink. Each FunctionFS state change updates bound/enabled and
-reports the UDC state to `Hooks::usb_state`. The receive loop queues the 8 reads at
-start, then while the function is enabled and bound takes each transfer (the reader has
-already queued the next read), records it and hands it to the decoder; read errors are
+reports the UDC state to `Hooks::usb_state`. While the function is
+enabled and bound, the receive loop keeps 8 reads queued and takes each transfer (the reader
+has already queued the next read), records it and hands it to the decoder; read errors are
 resubmitted by `BulkReader` and logged at most every 5 s (ESHUTDOWN only with debug
 logging), decode errors arrive as device events and are logged by the pipeline. The
 keyboard LED monitor reads `hid.bkb`'s node on its own thread. On stop the receive loop
@@ -427,7 +429,8 @@ whose packets the armed read may hold without a completion; a part of one makes 
 process's first transfer fail to decode, and that process re-plugs the device so the host
 redraws, unless it was re-plugged less than 5 minutes ago, deciding under the same
 `/run/usbkvm-replug.lock` as the deploy's restarts; a whole small update stays unseen until
-the host draws there again). Then it freezes the HID controller (the last reports go along), takes the lock the
+the host draws there again). Then it freezes the HID controller (the last reports go along, once an agent has released the
+keys and buttons it holds, as the next process would not do it), takes the lock the
 control loop holds around each batch of ep0 events and the signal lock (`HANDOVER`), reads
 the FunctionFS state, writes the handover version, the HID reports, the keyboard LEDs, whether
 agents are paused (`App::freeze`), the part of a command the decoder carries (`Par::carry`) and `Device::save_state` (flag, decompression table, the

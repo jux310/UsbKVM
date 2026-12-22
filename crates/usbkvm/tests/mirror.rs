@@ -64,6 +64,28 @@ async fn run<S>(host: &Host<S>, done: impl Fn(&[Vec<u8>], &[Vec<u8>]) -> bool) -
     (keyboard, pointer)
 }
 
+/// Sleeps in short steps: however late the test's thread runs, the check, which shares it,
+/// has its turns between them.
+async fn let_run(duration: Duration) {
+    const STEP: Duration = Duration::from_millis(10);
+    for _ in 0..duration.div_duration_f64(STEP) as u32 {
+        tokio::time::sleep(STEP).await;
+    }
+}
+
+/// Waits for this many moves of the pointer (at most 20 s), then a little longer so that
+/// anything more would show, and returns how many came.
+async fn count_moves(hid: &FakeHid, wanted: usize) -> usize {
+    let mut moves = 0;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+    while moves < wanted && tokio::time::Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        moves += hid.take(HidFunction::AbsoluteMouse).len();
+    }
+    let_run(Duration::from_millis(300)).await;
+    moves + hid.take(HidFunction::AbsoluteMouse).len()
+}
+
 /// Runs the check for many times its settle time, for hosts that should get nothing.
 async fn run_idle<S>(host: &Host<S>) -> (Vec<Vec<u8>>, Vec<Vec<u8>>) {
     run_for(host, timing(), Duration::from_millis(500)).await
@@ -72,7 +94,7 @@ async fn run_idle<S>(host: &Host<S>) -> (Vec<Vec<u8>>, Vec<Vec<u8>>) {
 /// [`run_idle`] for a screen that never stops changing: the still time asked for is far longer
 /// than a busy machine holds up the next change.
 async fn run_moving<S>(host: &Host<S>) -> (Vec<Vec<u8>>, Vec<Vec<u8>>) {
-    run_for(host, Timing { quiet: Duration::from_millis(400), ..timing() }, Duration::from_millis(800)).await
+    run_for(host, Timing { quiet: Duration::from_secs(2), ..timing() }, Duration::from_secs(3)).await
 }
 
 async fn run_for<S>(host: &Host<S>, timing: Timing, duration: Duration) -> (Vec<Vec<u8>>, Vec<Vec<u8>>) {
@@ -151,18 +173,16 @@ async fn the_display_going_off_and_on_does_not_allow_another_switch_on_a_black_f
         tokio::time::sleep(Duration::from_millis(5)).await;
         keyboard.extend(hid.take(HidFunction::Keyboard));
     }
-    // The probe after the switch, then nothing more.
-    tokio::time::sleep(Duration::from_millis(300)).await;
-    hid.take(HidFunction::AbsoluteMouse);
+    // The probes before and after the switch, then nothing more.
+    assert_eq!(count_moves(&hid, 4).await, 4);
     usb.set_display_enabled(false);
-    tokio::time::sleep(Duration::from_millis(50)).await;
+    let_run(Duration::from_millis(100)).await;
     usb.set_display_enabled(true);
-    tokio::time::sleep(Duration::from_millis(500)).await;
+    // The display coming back on is checked again.
+    assert_eq!(count_moves(&hid, 2).await, 2);
     task.abort();
     keyboard.extend(hid.take(HidFunction::Keyboard));
     assert_eq!(win_p_presses(&keyboard), 1);
-    // But the display coming back on is checked again.
-    assert_eq!(hid.take(HidFunction::AbsoluteMouse).len(), 2);
 }
 
 #[tokio::test]

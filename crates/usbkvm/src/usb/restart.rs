@@ -23,7 +23,8 @@
 //!    re-plugs the USB device so the host redraws everything (what every restart did
 //!    before), unless the device was re-plugged less than 5 minutes ago. A whole small
 //!    update cannot be noticed: its area stays as it was until the host draws there again;
-//! 2. freezes the HID controller (no report until the exec; none may be half sent);
+//! 2. freezes the HID controller (no report until the exec; none may be half sent, and an
+//!    agent must have released what it holds);
 //! 3. takes the ep0 lock (no control request half answered) and [`HANDOVER`] (no signal is
 //!    taken from now on: one sent meanwhile stays pending for the next process), checks that
 //!    the daemon is not stopping, and reads the FunctionFS state;
@@ -272,7 +273,8 @@ pub struct Restarter {
     since: Option<Instant>,
     /// What the last attempt waited for, for the message when the wait runs out.
     waiting_for: &'static str,
-    /// The last transfer handed to the decoder ended on a frame sync (true before the first).
+    /// The last transfer of the host's session handed to the decoder ended on a frame sync
+    /// (true before the first).
     ended_with_sync: bool,
     /// The receive loop's: no restart once the daemon is stopping.
     stop: StopToken,
@@ -356,6 +358,13 @@ impl Restarter {
         self.transferred(data, decoder, pipeline, usb);
     }
 
+    /// The host went away: it will complete neither the command nor the frame it left
+    /// unfinished, and the next bytes are the first of a new session.
+    pub fn host_gone(&mut self, decoder: &mut Decoder) {
+        decoder.discard_carry();
+        self.ended_with_sync = true;
+    }
+
     /// Records a transfer the receive loop hands to the decoder.
     fn transfer(&mut self, data: &[u8]) {
         if !data.is_empty() {
@@ -418,10 +427,16 @@ impl Restarter {
         }
         decoder.flush();
         let carry = decoder.carry();
-        let Some((_frozen, held)) = hooks.app().hid.freeze() else {
+        let Some((frozen, held)) = hooks.app().hid.freeze() else {
             self.waiting_for = "a keyboard or mouse batch to end";
             return Ok(());
         };
+        // Between the steps of an agent's batch, or before the release after one whose client
+        // left: the next process would not know that the agent has to release it.
+        if frozen.holds_input() && hooks.app().agent_lock.try_lock().is_err() {
+            self.waiting_for = "an agent to release the keys and buttons it holds";
+            return Ok(());
+        }
         let _replugging = lock(&REPLUG);
         if REPLUG_PENDING.load(Ordering::SeqCst) {
             self.waiting_for = "a re-plug of the USB device to end";
@@ -477,9 +492,8 @@ impl Restarter {
                     self.take(&data, decoder, pipeline, hooks, usb);
                     last_transfer = Instant::now();
                 }
-                // Not queued again at this target. Like the receive loop, hands nothing of
-                // the old session to the next one.
-                Err(e) if host_gone(&e) => decoder.discard_carry(),
+                // Not queued again at this target.
+                Err(e) if host_gone(&e) => self.host_gone(decoder),
                 _ => {}
             }
             if last_transfer.elapsed() >= SILENCE && self.ended_with_sync {
@@ -650,6 +664,105 @@ mod tests {
         // The host does not send its LEDs again: it saw no re-plug.
         assert_eq!(next_hooks.app().leds(), 2);
         assert!(next_hooks.app().agents_state().paused);
+    }
+
+    /// The receive loop's parts. The reads come from a pipe: empty, they fail with EAGAIN, as
+    /// on an endpoint the host disabled.
+    struct Receiver {
+        pipeline: Arc<Pipeline>,
+        hooks: Hooks,
+        decoder: Decoder,
+        reader: BulkReader,
+        host: std::io::PipeWriter,
+        usb: UsbState,
+        restarter: Restarter,
+    }
+
+    impl Receiver {
+        fn new() -> Self {
+            let (pipeline, hooks) = daemon();
+            let (bulk, host) = std::io::pipe().unwrap();
+            // SAFETY: fcntl on a descriptor this function owns.
+            assert_eq!(unsafe { libc::fcntl(bulk.as_raw_fd(), libc::F_SETFL, libc::O_NONBLOCK) }, 0);
+            let reader = BulkReader::new(File::from(std::os::fd::OwnedFd::from(bulk)), 2, 4096).unwrap();
+            let usb = UsbState::new(usbg::configfs::Gadget::new("/nonexistent"), String::new(), "/nonexistent/detached".into());
+            // No ep0, so the exec cannot be prepared: an attempt that gets that far fails.
+            let restarter = Restarter::new(-1, StopToken::new(), false);
+            let receiver = Receiver { decoder: pipeline.decoder(), pipeline, hooks, reader, host, usb, restarter };
+            receiver.enable(true);
+            receiver
+        }
+
+        fn enable(&self, enabled: bool) {
+            self.usb.set_ffs_state(FfsState { bound: true, enabled, suspended: false });
+        }
+
+        /// Two pixels, without the frame sync that ends a frame.
+        fn draw_part_of_a_frame(&mut self) {
+            self.host.write_all(&[0xaf, 0x68, 0, 0, 0, 2, 0x12, 0x34, 0x56, 0x78]).unwrap();
+            let data = self.reader.next(Some(Duration::from_secs(10))).unwrap().expect("a transfer").data().to_vec();
+            self.restarter.take(&data, &mut self.decoder, &self.pipeline, &self.hooks, &self.usb);
+        }
+
+        /// What a restart waits for, `None` when it goes as far as the exec.
+        fn waits_for(&mut self) -> Option<&'static str> {
+            self.restarter.waiting_for = "";
+            let result = self.restarter.attempt(&mut self.reader, &mut self.decoder, &self.pipeline, &self.hooks, &self.usb, Instant::now());
+            self.reader.set_queued_target(2);
+            match result {
+                Ok(()) => Some(self.restarter.waiting_for),
+                Err(e) => {
+                    assert_eq!(e.raw_os_error(), Some(libc::EBADF), "{e}");
+                    None
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_frame_the_host_left_unfinished_does_not_hold_up_a_restart() {
+        let mut r = Receiver::new();
+        r.draw_part_of_a_frame();
+        assert!(r.waits_for().is_some_and(|w| w.contains("pause its drawing")));
+
+        // The host leaves and is back, drawing nothing: the receive loop finds its reads failed.
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while !r.restarter.ended_with_sync && Instant::now() < deadline {
+            let detached = AtomicBool::new(false);
+            std::thread::scope(|scope| {
+                scope.spawn(|| {
+                    std::thread::sleep(Duration::from_millis(20));
+                    detached.store(true, Ordering::SeqCst);
+                });
+                super::super::receive_loop(&mut r.reader, &mut r.decoder, &mut r.restarter, &r.pipeline, &r.usb, &r.hooks, &detached);
+            });
+        }
+        assert_eq!(r.waits_for(), None);
+
+        // The same when a restart is asked for while the host is away.
+        r.draw_part_of_a_frame();
+        r.enable(false);
+        r.reader.submit().unwrap();
+        assert_eq!(r.waits_for(), None);
+        r.enable(true);
+        assert_eq!(r.waits_for(), None);
+    }
+
+    #[tokio::test]
+    async fn an_agent_releases_what_it_holds_before_a_restart() {
+        use crate::hid::KeyScan;
+        let mut r = Receiver::new();
+        let app = r.hooks.app().clone();
+        let batch = app.agent_lock.lock().await;
+        assert_eq!(r.waits_for(), None);
+        assert!(app.hid.send_keyboard(&[KeyScan::new(0xE1, true)], false).await);
+        assert!(r.waits_for().is_some_and(|w| w.contains("an agent")));
+        assert!(app.hid.send_keyboard(&[KeyScan::new(0xE1, false)], false).await);
+        assert_eq!(r.waits_for(), None);
+        drop(batch);
+        // A key held from the web UI goes along: its page releases it.
+        assert!(app.hid.send_keyboard(&[KeyScan::new(0xE1, true)], false).await);
+        assert_eq!(r.waits_for(), None);
     }
 
     #[test]
