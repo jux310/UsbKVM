@@ -2,7 +2,7 @@
 
 ## Build
 
-With Docker (BuildKit), for arm64 Linux:
+With Docker (BuildKit; Docker Engine on x86-64 also needs [arm64 emulation](https://docs.docker.com/build/building/multi-platform/#install-qemu-manually), here and for the Linux tests below), for arm64 Linux:
 
 ```shell
 cargo xtask build-pi

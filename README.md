@@ -40,7 +40,7 @@ KVM over IP through a single USB port. The device presents itself to the host as
 
 ## Quick start
 
-On the computer you build from (macOS or Linux) you need [Rust](https://rustup.rs/) 1.89 or later, Docker (BuildKit, running) and OpenSSL (on macOS from Homebrew: the system's cannot make the login password's hash), plus an SSH key for the Pi. For the Pi: a Raspberry Pi Zero 2 W, a microSD card with Raspberry Pi OS Lite 64-bit (Trixie or later) and a USB data cable to the host.
+On the computer you build from (macOS or Linux) you need [Rust](https://rustup.rs/) 1.89 or later, Docker (BuildKit, running; Docker Engine on x86-64 also needs [arm64 emulation](https://docs.docker.com/build/building/multi-platform/#install-qemu-manually)) and OpenSSL (on macOS from Homebrew: the system's cannot make the login password's hash), plus an SSH key for the Pi. For the Pi: a Raspberry Pi Zero 2 W, a microSD card with Raspberry Pi OS Lite 64-bit (Trixie or later) and a USB data cable to the host.
 
 Build the Pi binary in Docker:
 
