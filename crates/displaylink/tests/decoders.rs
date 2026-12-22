@@ -3,6 +3,7 @@
 //! same points; and the recorded Windows stream gives the reference hash.
 
 use displaylink::{Device, Edid, FB_LEN, NoObserver, Observer, ParallelDecoder, ParallelStats, SequentialDecoder, SharedDevice, TransferInfo, replay};
+use std::io::Write;
 use std::sync::{Arc, Mutex};
 
 mod common;
@@ -12,13 +13,12 @@ const WINDOW: usize = 1 << 20;
 
 /// A random valid command stream: every command kind, table loads (a second
 /// one mid-stream), register runs with frame syncs, padding. Commands stay
-/// under 1000 bytes so any split can be carried.
-fn random_stream(rng: &mut Rng, commands: usize) -> (Vec<u8>, u64, Vec<usize>) {
+/// under 1000 bytes so any split can be carried. `addr` picks the addresses.
+fn random_stream(rng: &mut Rng, commands: usize, addr: fn(&mut Rng) -> usize) -> (Vec<u8>, u64, Vec<usize>) {
     let mut s = Vec::new();
     let mut ends = Vec::new();
     let mut syncs = 0;
     let mut table: Vec<(u16, u16)> = Vec::new();
-    let addr = |rng: &mut Rng| rng.below(WINDOW as u64) as usize;
     let a24 = |a: usize| [(a >> 16) as u8, (a >> 8) as u8, a as u8];
     for i in 0..commands {
         ends.push(s.len());
@@ -131,8 +131,9 @@ fn split<'a>(rng: &mut Rng, s: &'a [u8], ends: &[usize]) -> Vec<&'a [u8]> {
     out
 }
 
+/// FNV-1a over 8-byte words (whole ones only).
 fn fnv(b: &[u8]) -> u64 {
-    b.iter().fold(0xcbf2_9ce4_8422_2325u64, |h, &x| (h ^ x as u64).wrapping_mul(0x100_0000_01b3))
+    b.as_chunks::<8>().0.iter().fold(0xcbf2_9ce4_8422_2325u64, |h, &x| (h ^ u64::from_le_bytes(x)).wrapping_mul(0x100_0000_01b3))
 }
 
 /// Records a hash of the framebuffer window and the mode at every sync, and
@@ -174,6 +175,18 @@ impl Decoder {
         }
     }
 
+    /// Submits `transfers`, waiting once: after the first table, so that what follows is
+    /// decoded ahead however slow the workers start (later tables race with them).
+    fn submit_all(&mut self, transfers: &[&[u8]]) {
+        let first_table = transfers.iter().position(|t| t.windows(4).any(|w| w == [0xaf, 0xe0, 0x26, 0x38]));
+        for (i, t) in transfers.iter().enumerate() {
+            self.submit(t);
+            if first_table == Some(i) {
+                self.flush();
+            }
+        }
+    }
+
     fn discard_carry(&mut self) {
         match self {
             Decoder::Sequential(d) => d.discard_carry(),
@@ -181,14 +194,18 @@ impl Decoder {
         }
     }
 
+    fn flush(&self) {
+        if let Decoder::Parallel(d) = self {
+            d.flush();
+        }
+    }
+
     /// The unfinished command left once everything submitted has been applied.
     fn carry(&self) -> Vec<u8> {
+        self.flush();
         match self {
             Decoder::Sequential(d) => d.carry(),
-            Decoder::Parallel(d) => {
-                d.flush();
-                d.carry()
-            }
+            Decoder::Parallel(d) => d.carry(),
         }
     }
 }
@@ -222,9 +239,7 @@ fn run_all(transfers: &[&[u8]], workers: usize) -> Outcome {
     let shared = SharedDevice::new(device());
     let rec = Arc::new(Recorder::default());
     let mut dec = Decoder::new(&shared, workers, rec.clone());
-    for t in transfers {
-        dec.submit(t);
-    }
+    dec.submit_all(transfers);
     let carry = dec.carry();
     if let Decoder::Parallel(par) = &dec {
         let st = par.stats();
@@ -239,7 +254,7 @@ fn run_all(transfers: &[&[u8]], workers: usize) -> Outcome {
 fn sequential_and_parallel_match_one_process() {
     let mut rng = Rng(0x2545_f491_4f6c_dd1d);
     for round in 0..6 {
-        let (stream, syncs, ends) = random_stream(&mut rng, 3000);
+        let (stream, syncs, ends) = random_stream(&mut rng, 3000, |rng| rng.below(WINDOW as u64) as usize);
         let mut whole = device();
         assert_eq!(whole.process(&stream), stream.len());
         let events = whole.take_events();
@@ -263,6 +278,96 @@ fn sequential_and_parallel_match_one_process() {
             assert!(ahead > transfers.len() / 4, "round {round}: only {ahead} of {} decoded ahead", transfers.len());
         }
     }
+}
+
+/// A panic in one of a decoder's threads (which have no name) ends the process, as in the
+/// release build: the test would wait for that thread for ever.
+fn abort_on_decoder_panic() {
+    let hook = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        if std::thread::current().name().is_some() {
+            return hook(info);
+        }
+        // Not eprintln!, which the test harness captures.
+        let _ = writeln!(std::io::stderr(), "decoder thread: {info}");
+        std::process::abort();
+    }));
+}
+
+/// Damages about one command in 40 of the valid stream `s` (a byte changed, its end cut or
+/// repeated) and splits the result into transfers, five of six on command boundaries.
+fn damage(rng: &mut Rng, s: &[u8], ends: &[usize]) -> Vec<Vec<u8>> {
+    let mut out = vec![Vec::new()];
+    let mut room = 0;
+    for (i, &start) in ends.iter().enumerate() {
+        let mut command = s[start..ends.get(i + 1).copied().unwrap_or(s.len())].to_vec();
+        if command.len() > 1 && rng.below(40) == 0 {
+            let at = 1 + rng.below(command.len() as u64 - 1) as usize;
+            match rng.below(3) {
+                0 => command[at] = rng.byte(),
+                1 => command.truncate(at),
+                _ => command.extend_from_within(at..),
+            }
+        }
+        let last = out.last_mut().unwrap();
+        last.extend(&command);
+        if last.len() > room {
+            let cut = if rng.below(6) == 0 { rng.below(command.len() as u64 + 1) as usize } else { 0 };
+            let rest = last.split_off(last.len() - cut);
+            out.push(rest);
+            room = rng.below(600) as usize;
+        }
+    }
+    out.retain(|t| !t.is_empty());
+    out
+}
+
+/// Damaged streams, with addresses up to the last one: both decoders do the same with them,
+/// whatever that is. The parallel one has its own copy of every command's length rules.
+#[test]
+fn damaged_streams_decode_alike() {
+    abort_on_decoder_panic();
+    let mut rng = Rng(0x9e37_79b9_7f4a_7c15);
+    let addr = |rng: &mut Rng| if rng.below(4) == 0 { 0xff_ffff - rng.below(600) as usize } else { rng.below(1 << 14) as usize };
+    let (mut total, mut ahead, mut errors) = (0, 0, 0);
+    for round in 0..6 {
+        let mut decoders = [0, 1, 3].map(|workers| {
+            let (shared, rec) = (SharedDevice::new(device()), Arc::new(Recorder::default()));
+            (Decoder::new(&shared, workers, rec.clone()), shared, rec)
+        });
+        for stream in 0..50 {
+            let (valid, _, ends) = random_stream(&mut rng, 100, addr);
+            // The first stream of a device has no table until its middle.
+            let transfers = damage(&mut rng, &valid, &ends[(stream == 0) as usize..]);
+            let transfers: Vec<&[u8]> = transfers.iter().map(|t| &t[..]).collect();
+            for (decoder, shared, _) in &mut decoders {
+                shared.lock().dirty_mut().clear();
+                decoder.submit_all(&transfers);
+                decoder.flush();
+            }
+            let [(sequential, expected, seq), parallel @ ..] = &decoders;
+            let expected = expected.lock();
+            let seq_transfers = std::mem::take(&mut *seq.transfers.lock().unwrap());
+            let seq_syncs = std::mem::take(&mut *seq.syncs.lock().unwrap());
+            for (decoder, shared, par) in parallel {
+                let device = shared.lock();
+                let at = format!("round {round}, stream {stream}");
+                assert!(device.framebuffer() == expected.framebuffer(), "{at}: framebuffer");
+                assert_eq!(device.registers(), expected.registers(), "{at}");
+                assert_eq!(device.mode(), expected.mode(), "{at}");
+                assert_eq!(device.dirty().bits(), expected.dirty().bits(), "{at}: dirty map");
+                assert_eq!(device.events_snapshot(), expected.events_snapshot(), "{at}");
+                assert_eq!(std::mem::take(&mut *par.syncs.lock().unwrap()), seq_syncs, "{at}: frames at the syncs");
+                let par_transfers = std::mem::take(&mut *par.transfers.lock().unwrap());
+                assert_eq!(flags(&par_transfers), flags(&seq_transfers), "{at}");
+                assert_eq!(decoder.carry(), sequential.carry(), "{at}");
+                total += transfers.len();
+                ahead += par_transfers.iter().filter(|t| t.ahead).count();
+            }
+        }
+        errors += decoders[0].1.lock().decode_errors();
+    }
+    assert!(ahead > total / 4 && errors > 100, "{ahead} of {total} transfers decoded ahead, {errors} errors");
 }
 
 /// A pixel write split so that its last bytes (a black pixel, zeros) arrive with a
