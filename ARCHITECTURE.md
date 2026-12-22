@@ -350,7 +350,10 @@ absolute mouse report 1 of 6 bytes and wheel report 2), so `HidDevice` only writ
 The absolute mouse spans the host's desktop, which Windows maps to its main display: with a
 duplicated desktop of another shape (4:3 on the 16:9 screen) the frame has black bars, and
 `HidController::content_area` finds the area between them (at most every 250 ms for a
-changing frame), so positions in screen pixels land where they are on screen.
+changing frame, on a blocking thread while pointer moves use the last area, up to 1 s old),
+so positions in screen pixels land where they are on screen. A position is sent as the middle
+of its pixel, `(2 * p + 1) * 32767 / (2 * size)`: hosts truncate when they map it back, so a
+pixel's edge would land on the pixel before it.
 
 `mirror::supervise` (started by `run_until`) keeps the host's main screen on UsbKVM. While
 the UDC is configured, the display enabled, the absolute mouse active and the host's

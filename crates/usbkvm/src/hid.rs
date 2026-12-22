@@ -168,7 +168,6 @@ pub struct HidState {
 pub struct HidController {
     device: Arc<dyn HidDevice>,
     usb: Arc<dyn Usb>,
-    screen: Arc<dyn Screen>,
     state: Mutex<HidState>,
     /// `--allow-replug`: an explicit mouse type change may switch the mouse function.
     allow_replug: bool,
@@ -176,22 +175,50 @@ pub struct HidController {
     /// it may hold a press whose release never arrived, or have forgotten one the state still
     /// has, so everything is released when it takes reports again.
     stale: std::sync::atomic::AtomicBool,
-    /// The last [`HidController::content_area`].
-    content: std::sync::Mutex<Option<ContentArea>>,
+    content: Arc<Content>,
 }
 
-/// A content area found in the frame of `seq` and `size`, at `at`.
-#[derive(Clone, Copy)]
+/// Finds the desktop's area of the screen ([`HidController::content_area`]).
+struct Content {
+    screen: Arc<dyn Screen>,
+    last: std::sync::Mutex<Option<ContentArea>>,
+}
+
+/// A content area found in the frame of `seq` and `size`.
 struct ContentArea {
     seq: u32,
-    at: Instant,
     size: (u32, u32),
     rect: Rect,
+    /// When the frame was last known to be this one.
+    at: Instant,
+    /// A blocking thread is looking at a newer frame.
+    refreshing: bool,
 }
 
 /// How long a found content area is used for a changed frame before the frame is looked at
 /// again (the scan reads the bars' pixels, and pointer moves come many times a second).
 const CONTENT_RECHECK: Duration = Duration::from_millis(250);
+
+/// How old a content area may be to be used while the changed frame is looked at.
+const CONTENT_MAX_AGE: Duration = Duration::from_secs(1);
+
+impl Content {
+    /// Looks at the frame. Takes the frame lock, which the publisher holds while it waits for
+    /// a frame sync: only from a blocking thread.
+    fn scan(&self) -> Rect {
+        let mut rect = Rect { x: 0, y: 0, width: 0, height: 0 };
+        self.screen.with_frame(&mut |pixels, width, height, seq| {
+            rect = crate::content::content_rect(pixels, width, height);
+            // Stored under the frame lock, so scans store in the order of their frames.
+            let found = ContentArea { seq, size: (width, height), rect, at: Instant::now(), refreshing: false };
+            let previous = self.last.lock().unwrap_or_else(|e| e.into_inner()).replace(found);
+            if previous.is_none_or(|c| c.rect != rect) {
+                logger::debug(|| format!("Desktop area on the screen: {}x{} at {},{}", rect.width, rect.height, rect.x, rect.y));
+            }
+        });
+        rect
+    }
+}
 
 /// Outcome of a mouse batch.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -353,35 +380,36 @@ impl HidController {
         Self {
             device,
             usb,
-            screen,
             state: Mutex::new(HidState::default()),
             stale: std::sync::atomic::AtomicBool::new(false),
             allow_replug,
-            content: std::sync::Mutex::new(None),
+            content: Arc::new(Content { screen, last: std::sync::Mutex::new(None) }),
         }
     }
 
     /// The part of the screen the host's desktop fills (`content::content_rect`): where the
-    /// absolute mouse's range lies.
-    pub fn content_area(&self) -> Rect {
-        let (seq, size) = (self.screen.seq(), self.screen.size());
-        let mut cached = self.content.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(c) = *cached
+    /// absolute mouse's range lies. While the frame changes it may be up to
+    /// [`CONTENT_MAX_AGE`] old, so that pointer moves do not wait for the frame lock.
+    pub async fn content_area(&self) -> Rect {
+        let (seq, size) = (self.content.screen.seq(), self.content.screen.size());
+        if let Some(c) = self.content.last.lock().unwrap_or_else(|e| e.into_inner()).as_mut()
             && c.size == size
-            && (c.seq == seq || c.at.elapsed() < CONTENT_RECHECK)
         {
-            return c.rect;
+            if c.seq == seq {
+                c.at = Instant::now();
+            }
+            let age = c.at.elapsed();
+            if age >= CONTENT_RECHECK && age < CONTENT_MAX_AGE && !c.refreshing {
+                c.refreshing = true;
+                let content = self.content.clone();
+                tokio::task::spawn_blocking(move || content.scan());
+            }
+            if age < CONTENT_MAX_AGE {
+                return c.rect;
+            }
         }
-        let mut found = ContentArea { seq, at: Instant::now(), size, rect: Rect { x: 0, y: 0, width: size.0, height: size.1 } };
-        self.screen.with_frame(&mut |pixels, width, height, seq| {
-            found = ContentArea { seq, at: Instant::now(), size: (width, height), rect: crate::content::content_rect(pixels, width, height) };
-        });
-        if cached.is_none_or(|c| c.rect != found.rect) {
-            let r = found.rect;
-            logger::debug(|| format!("Desktop area on the screen: {}x{} at {},{}", r.width, r.height, r.x, r.y));
-        }
-        *cached = Some(found);
-        found.rect
+        let content = self.content.clone();
+        blocking(move || content.scan()).await
     }
 
     pub fn absolute_mouse_active(&self) -> bool {
@@ -564,13 +592,11 @@ impl HidController {
             let last = state.absolute;
             let base = if reset { last.remove_all_buttons() } else { last };
             let force = std::mem::take(&mut reset);
-            let area = if event.position.is_some() { self.content_area() } else { Rect { x: 0, y: 0, width: 0, height: 0 } };
-            let report = AbsoluteMouseReport {
-                id: ABSOLUTE_REPORT_ID,
-                buttons: (base.buttons | to_hid_buttons(event.down)) & !to_hid_buttons(event.up),
-                x: event.position.map_or(last.x, |p| scale_coordinate(offset(p.0, area.x), area.width)),
-                y: event.position.map_or(last.y, |p| scale_coordinate(offset(p.1, area.y), area.height)),
+            let (x, y) = match event.position {
+                Some(position) => absolute_position(position, self.content_area().await),
+                None => (last.x, last.y),
             };
+            let report = AbsoluteMouseReport { id: ABSOLUTE_REPORT_ID, buttons: (base.buttons | to_hid_buttons(event.down)) & !to_hid_buttons(event.up), x, y };
 
             if force || report != last {
                 let (w, result) = write(writer, report.bytes().to_vec()).await;
@@ -593,6 +619,11 @@ impl HidController {
         }
         PointerResult::Sent
     }
+}
+
+/// The absolute mouse's coordinates of a screen position, in the desktop's `area`.
+fn absolute_position((x, y): (i16, i16), area: Rect) -> (i16, i16) {
+    (scale_coordinate(offset(x, area.x), area.width), scale_coordinate(offset(y, area.y), area.height))
 }
 
 /// A screen position relative to the content area's edge at `start` (negative: in the bar
@@ -622,6 +653,11 @@ mod tests {
         let hid = Arc::new(FakeHid::new());
         let usb = Arc::new(FakeUsb::configured());
         (HidController::new(hid.clone(), usb, screen, true), hid)
+    }
+
+    /// Makes the last found content area this old.
+    fn age_content(c: &HidController, age: Duration) {
+        c.content.last.lock().unwrap().as_mut().unwrap().at = Instant::now() - age;
     }
 
     #[tokio::test]
@@ -811,7 +847,7 @@ mod tests {
         screen.fill(Rect { x: 200, y: 0, width: 1200, height: 900 }, 0x8410);
         let hid = Arc::new(FakeHid::new());
         let c = HidController::new(hid.clone(), Arc::new(FakeUsb::configured()), screen.clone(), true);
-        assert_eq!(c.content_area(), Rect { x: 200, y: 0, width: 1200, height: 900 });
+        assert_eq!(c.content_area().await, Rect { x: 200, y: 0, width: 1200, height: 900 });
         let moves = [(200, 0), (800, 450), (1400, 900), (50, 450), (1550, 450)];
         let events: Vec<PointerEvent> = moves.iter().map(|&p| PointerEvent::new(buttons::NONE, buttons::NONE, Some(p), 0, 0)).collect();
         assert!(c.send_absolute_mouse(&events, true, false).await.sent());
@@ -821,10 +857,10 @@ mod tests {
         assert_eq!(xs, vec![13, 16397, 32767, 0, 32767]);
 
         // Without bars the whole screen counts again, once the frame changed and the found
-        // area is old enough.
+        // area is too old.
         screen.fill(Rect { x: 0, y: 0, width: 1600, height: 900 }, 0x8410);
-        tokio::time::sleep(CONTENT_RECHECK).await;
-        assert_eq!(c.content_area(), Rect { x: 0, y: 0, width: 1600, height: 900 });
+        age_content(&c, CONTENT_MAX_AGE);
+        assert_eq!(c.content_area().await, Rect { x: 0, y: 0, width: 1600, height: 900 });
     }
 
     #[tokio::test]
@@ -906,6 +942,51 @@ mod tests {
                 assert_eq!(sent * size as u64 / 32768, pixel as u64, "{size}");
                 assert_eq!(sent * 65535 / 32767 * size as u64 / 65536, pixel as u64, "{size}");
             }
+        }
+    }
+
+    /// The publisher holds the frame lock while it waits for a frame sync: a pointer move
+    /// must neither wait for it nor block the async thread it runs on.
+    #[tokio::test]
+    async fn a_move_does_not_wait_for_the_frame_lock() {
+        use std::sync::mpsc;
+        let pipeline = crate::pipeline::Pipeline::new(&crate::parse_options(&["-l", "127.0.0.1:0"]).unwrap());
+        let c = HidController::new(Arc::new(FakeHid::new()), Arc::new(FakeUsb::configured()), pipeline.clone(), true);
+        // A 1920x1080 frame, gray between black bars of `bar` pixels.
+        let draw = |bar: usize| {
+            let mut frame = pipeline.store.lock();
+            for row in frame.pixels_mut().as_chunks_mut::<1920>().0 {
+                row.fill(0);
+                row[bar..1920 - bar].fill(0x8410);
+            }
+            let mut tiles = video::DirtyTiles::with_size(1920, 1080);
+            tiles.set_all();
+            frame.update(&tiles, None);
+        };
+        draw(0);
+        assert_eq!(c.content_area().await, Rect { x: 0, y: 0, width: 1920, height: 1080 });
+
+        // The frame changed, so a move looks for its bars again, while the lock is held.
+        draw(240);
+        let (locked_tx, locked) = mpsc::channel();
+        let (release, released) = mpsc::channel::<()>();
+        let store = pipeline.store.clone();
+        let publisher = std::thread::spawn(move || {
+            let _frame = store.lock();
+            locked_tx.send(()).unwrap();
+            released.recv_timeout(Duration::from_secs(10)).is_ok()
+        });
+        locked.recv().unwrap();
+        age_content(&c, CONTENT_RECHECK);
+        assert!(c.send_absolute_mouse(&[PointerEvent::new(0, 0, Some((800, 450)), 0, 0)], false, false).await.sent());
+        let _ = release.send(());
+        assert!(publisher.join().unwrap(), "the move waited for the frame lock");
+
+        // The bars it found meanwhile are used from then on.
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while c.content_area().await.x != 240 {
+            assert!(Instant::now() < deadline, "the new area is never used");
+            tokio::time::sleep(Duration::from_millis(1)).await;
         }
     }
 }

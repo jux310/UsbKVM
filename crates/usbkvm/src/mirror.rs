@@ -191,7 +191,7 @@ pub enum Probe {
 /// moves always happen, so the pointer ends at the second point and the next probe's first
 /// move is a real one (a move to where the pointer already is sends nothing).
 pub async fn probe(app: &App, timing: Timing) -> Probe {
-    let area = app.hid.content_area();
+    let area = app.hid.content_area().await;
     let points = [(area.x + area.width / 4, area.y + area.height / 4), (area.x + area.width * 3 / 4, area.y + area.height * 3 / 4)];
     let (width, height) = app.screen.size();
     let mut result = Probe::Shown;
