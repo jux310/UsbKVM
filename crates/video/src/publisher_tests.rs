@@ -241,7 +241,7 @@ fn waits_for_frame_sync() {
     let checker = {
         let (rig, done) = (rig.clone(), done.clone());
         thread::spawn(move || {
-            let mut torn = 0;
+            let mut torn = Vec::new();
             let mut seen = 0;
             while !done.load(Ordering::Acquire) {
                 let waiter = rig.store.update_waiter();
@@ -258,7 +258,7 @@ fn waits_for_frame_sync() {
                 if top >= 10 {
                     seen += 1;
                     if top != bottom {
-                        torn += 1;
+                        torn.push(top);
                     }
                 }
             }
@@ -266,14 +266,24 @@ fn waits_for_frame_sync() {
         })
     };
 
+    // Frames whose second half came after the idle time, because a loaded machine overslept:
+    // the publisher rightly shows them half drawn.
+    let mut late = Vec::new();
     for k in 1..=80u16 {
+        let start = Instant::now();
         rig.transfer(false, |s| s.fill(0, 0, 256, 64, k));
         thread::sleep(Duration::from_millis(4));
-        rig.transfer(true, |s| s.fill(0, 64, 256, 64, k));
+        rig.transfer(true, |s| {
+            s.fill(0, 64, 256, 64, k);
+            if start.elapsed() >= Duration::from_nanos(IDLE_TIME) {
+                late.push(k);
+            }
+        });
         thread::sleep(Duration::from_millis(4));
     }
     done.store(true, Ordering::Release);
     let (seen, torn) = checker.join().unwrap();
+    let torn = torn.iter().filter(|k| !late.contains(k)).count();
     assert!(seen > 10, "only {seen} frames published");
     // A tiny window remains: a transfer applied but not yet reported when the
     // publisher takes the lock.
