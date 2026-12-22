@@ -481,7 +481,8 @@ ioctls, mmap and poll. libturbojpeg is linked statically from `libturbojpeg.a`
 `libturbojpeg.so`. The V4L2 encoder (`src/v4l2.rs`) declares the structs and ioctl
 numbers of `linux/videodev2.h` it uses, and a test pins their sizes, offsets and
 numbers to the arm64 kernel header; it handles the bcm2835 firmware quirks. On the
-Pi `video_bench hw` gives the numbers in `docs/results.md`. Off Linux the V4L2
+Pi `video_bench hw` gives the numbers in `docs/results.md` and `video_bench bars`
+shows which YCbCr matrix the firmware converts with. Off Linux the V4L2
 calls fail with `ENODEV`.
 
 ### Decoder side
@@ -614,7 +615,7 @@ pub struct EncoderSettings { pub quality: u8, pub subsampling: Subsampling, pub 
 pub enum JpegInput { Yuv, Rgbx }                // JpegInput::parse("yuv"|"rgbx")
 pub enum Subsampling { S444, S422, S420, Gray, S440 } // parse(), name() ("420", "Gray")
 pub struct JpegFrameEncoder;
-pub mod jpeg { Compressor::{new, compress_rgbx, compress_yuv_planes, max_len}, Decompressor::{new, header, decompress_rgbx}, buf_size }
+pub mod jpeg { Compressor::{new, compress_rgbx, compress_yuv_planes}, Decompressor::{new, header, decompress_rgbx}, buf_size }
 pub mod yuv { PlaneSizes, convert, rgb565_row_to_rgbx, rgb565_to_rgbx }
 pub mod v4l2 { V4l2Encoder::{is_available, open, begin_frame, pending_frame, finish_frame, encode}, V4l2Options, DEFAULT_DEVICE } // RGB565 to H.264
 
@@ -626,10 +627,10 @@ pub struct H264Hub;                             // Clone; new(Arc<FrameStore>, H
 impl H264Hub { pub fn is_available(&self) -> bool; pub fn subscribe(&self) -> H264Subscription;
     pub fn request_key_frame(&self); pub fn viewers(&self) -> usize; }
 impl H264Subscription { pub fn next(&self) -> impl Future<Output = Option<H264Packet>>; pub fn next_blocking(..); }
-// RectPacket / H264Packet: Clone + AsRef<[u8]> + Deref<[u8]> (the exact bytes to write;
+// RectPacket / H264Packet: Clone + AsRef<[u8]> + Deref<[u8]> (the bytes to send;
 // Bytes::from_owner(packet) for hyper), source_timestamp(); H264Packet: key_frame(), sequence(), access_unit()
-pub mod wire { rect_header, h264_header, parse_rects, parse_h264, h264_nal_types }
-pub mod stats { pub fn take() -> VideoStats; pub fn peek() -> VideoStats } // counters, ns
+pub mod wire { rect_header, parse_rects, h264_nal_types }
+pub mod stats { pub fn totals() -> VideoStats } // counters since the start, ns
 pub mod sync { pub fn block_on(..); pub fn block_on_timeout(..) }
 pub mod synthetic { SyntheticSource } // FrameSource for tests and tools
 ```
@@ -637,15 +638,14 @@ pub mod synthetic { SyntheticSource } // FrameSource for tests and tools
 The encode threads ("rect stream", one per settings group; "h264 stream")
 are plain threads; `next()` futures work with any executor. Rect stream: one encode per change and group, one packet
 slot per viewer, skipped tiles re-sent with its next packet, a joining viewer
-gets the full screen. H.264: one encoder, frames on change and once a second
+gets the full screen, images of up to 4096 pixels use quality 95 or more and 4:4:4 (except gray). H.264: one encoder, frames on change and once a second
 while the screen stays still (browsers ask for a keyframe after 3 s without one), IDR on join/request/overflow (queue of 4) at most once per second,
 the next frame requested from the publisher while the VideoCore encodes, the
 encoder closed when the last viewer leaves, viewers ended after 3 failed
 encodes in a row.
 
 Wire bytes (unit-tested): rect records `u16 screenW, screenH, x, y; u32 len`
-then the JPEG; H.264 records `u16 w, h; u32 flags (bit 0 key); u32 len` then
-one Annex B access unit. `crates/webui/src/video/mjpeg.rs` drops the stream if one rect image exceeds
+then the JPEG. An H.264 packet is one Annex B access unit. `crates/webui/src/video/mjpeg.rs` drops the stream if one rect image exceeds
 8 MiB. At most `rects::MAX_GROUPS` (4) JPEG settings have an encode group at a time
 (each is a thread and an encoder); `/kvm/screen.mjpeg` answers 503 for a fifth.
 
@@ -692,7 +692,7 @@ Pi results of `examples/video_bench.rs` and the replay runs are in
   publisher, encoders, HTTP, agent API, web) from a recording instead of USB, on
   any port and without touching the gadget, so the web UI and API can be tested
   end to end on the Pi next to the live service, in a Linux container or on macOS.
-- Wire formats: the rect stream, H.264 frames, events and JSON bodies are
+- Wire formats: the rect stream, events and JSON bodies are
   unit-tested (`video/src/wire.rs`, `usbkvm/tests`), and the web UI uses the same Rust
   structs (`usbkvm-api`).
 - WebRTC: `usbkvm/tests/webrtc.rs` runs a str0m client against the daemon over UDP on

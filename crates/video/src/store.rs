@@ -206,8 +206,9 @@ impl FrameStore {
     /// A change accumulator for one encoder; `changed` runs after each published change,
     /// outside the frame lock.
     pub fn create_client(self: &Arc<Self>, changed: Option<Arc<dyn Fn() + Send + Sync>>) -> Client {
-        let (width, height) = self.size();
+        // The size under the client lock: `resize` changes both under it.
         let mut shared = lock(&self.shared);
+        let (width, height) = self.size();
         let id = shared.next_client;
         shared.next_client += 1;
         let mut state = ClientState { id, dirty: DirtyTiles::new(), since: None, changed };
@@ -332,8 +333,11 @@ impl FrameGuard<'_> {
 
 impl Drop for FrameGuard<'_> {
     fn drop(&mut self) {
+        // Compared before the lock is released: a change published right after is not this
+        // guard's.
+        let changed = self.store.update_count() != self.start_count;
         drop(self.data.take());
-        if self.store.update_count() != self.start_count {
+        if changed {
             self.store.updates.increment();
             let callbacks: Vec<Callback> = lock(&self.store.shared).clients.iter().filter_map(|c| c.changed.clone()).collect();
             for callback in callbacks {
@@ -555,5 +559,50 @@ mod tests {
         release.send(()).unwrap();
         reader.join().unwrap();
         assert!(!waiter.is_done());
+    }
+
+    // The other side of that race: a change published right after a reader released the
+    // lock is not the reader's either.
+    #[test]
+    fn a_change_wakes_the_waiters_once() {
+        let store = FrameStore::new(64 * 64, 64, 64);
+        let mut tiles = DirtyTiles::with_size(64, 64);
+        tiles.mark_row(0, 1);
+        let before = store.updates.value();
+        let done = std::sync::atomic::AtomicBool::new(false);
+        const CHANGES: u64 = 10_000;
+        std::thread::scope(|scope| {
+            for _ in 0..2 {
+                scope.spawn(|| {
+                    while !done.load(Ordering::Relaxed) {
+                        drop(store.lock());
+                    }
+                });
+            }
+            for _ in 0..CHANGES {
+                store.lock().update(&tiles, None);
+            }
+            done.store(true, Ordering::Relaxed);
+        });
+        assert_eq!(store.updates.value() - before, CHANGES);
+    }
+
+    // A client created while the screen is resized starts with the new size: with the old
+    // one every later change would count as the whole screen.
+    #[test]
+    fn client_created_during_a_resize_has_the_new_size() {
+        let store = FrameStore::new(128 * 128, 64, 64);
+        let client = std::thread::scope(|scope| {
+            // `resize` stores the size under this lock.
+            let shared = lock(&store.shared);
+            let creator = scope.spawn(|| store.create_client(None));
+            std::thread::sleep(Duration::from_millis(50)); // it blocks on the lock
+            store.size.store((128 << 32) | 128, Ordering::Release);
+            drop(shared);
+            creator.join().unwrap()
+        });
+        let shared = lock(&store.shared);
+        let dirty = &shared.clients.iter().find(|c| c.id == client.id).unwrap().dirty;
+        assert_eq!((dirty.width(), dirty.height()), (128, 128));
     }
 }

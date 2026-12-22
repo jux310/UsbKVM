@@ -1,5 +1,5 @@
 //! Counters for the statistics line (its video part).
-//! Durations are in nanoseconds. [`take`] returns the counts since the last call.
+//! Durations are in nanoseconds. They only grow; readers print differences.
 
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
@@ -20,15 +20,8 @@ macro_rules! counters {
             $($name: AtomicU64::new(0),)*
         };
 
-        /// The counts since the last call (and resets them).
-        pub fn take() -> VideoStats {
-            VideoStats {
-                $($name: COUNTERS.$name.swap(0, Ordering::Relaxed),)*
-            }
-        }
-
-        /// The counts since the last [`take`], without resetting them.
-        pub fn peek() -> VideoStats {
+        /// The counts since the process started.
+        pub fn totals() -> VideoStats {
             VideoStats {
                 $($name: COUNTERS.$name.load(Ordering::Relaxed),)*
             }
@@ -57,8 +50,6 @@ counters!(
     sync_timeouts,
     sync_publishes,
     decoder_stall_ns,
-    partial_diffs_checked,
-    partial_diff_mismatches,
     // JPEG rect streams
     video_frames_encoded,
     video_encode_ns,
@@ -70,7 +61,6 @@ counters!(
     h264_frames,
     h264_key_frames,
     h264_encode_ns,
-    h264_prepare_ns,
     h264_bytes,
     h264_latency_ns,
     h264_latency_samples,
