@@ -449,8 +449,8 @@ for a daemon-reload) give the same process lines as the files on disk: every lin
 file read as systemd v257 reads it (comments first, one byte order mark, continued lines,
 blanks), each line with its section (a file with a carriage return or NUL byte compared
 whole), with the same service manager environment (`systemctl show-environment`, also
-recorded), no unit change waiting for a daemon-reload and neither an `EnvironmentFile` (also
-checked in systemd's parsed `EnvironmentFiles`) nor `PassEnvironment`;
+recorded), no unit change waiting for a daemon-reload and neither an `EnvironmentFile` nor
+`PassEnvironment` (as systemd parsed them);
 then it writes the request, sends SIGUSR2, waits for the status and switches the web UI to the
 `.next` link beside the daemon's `--web-dir`. Otherwise the reload fails and nothing changes.
 `usbkvm --self-test` runs the WebRTC cryptography once (a DTLS handshake in memory and the
