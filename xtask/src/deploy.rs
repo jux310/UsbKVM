@@ -289,6 +289,10 @@ if [ "${pid:-0}" -gt 0 ]; then
 else
 	restart_service
 fi
+# A start of the service attaches the device again, but a build from before this mark of a
+# disconnect from the web UI does not remove it, and usbkvm-recover then ignores a wedged
+# controller. One newer than the start is true: a restart in place keeps USB disconnected.
+[ /run/usbkvm.detached -nt /run/usbkvm.invocation ] || sudo rm -f /run/usbkvm.detached
 # Whatever happened above, the service must now run the installed build.
 running=$(systemctl show -P MainPID usbkvm)
 if ! runs_installed "$running"; then
@@ -542,8 +546,10 @@ mod tests {
             r#"{}
             expect "build new, unit new, web UI embedded, starts 2"
             grep -F 'user = "x:it'"'"'s $1 \"x\" \\"' /fake/curl-config
+            touch /run/usbkvm.detached
             {}
-            expect "build old, unit old, web UI embedded, starts 3""#,
+            expect "build old, unit old, web UI embedded, starts 3"
+            test ! -e /run/usbkvm.detached"#,
             deploy(true, true),
             rollback()
         ));
@@ -555,8 +561,11 @@ mod tests {
         on_the_pi(&format!(
             r#"{}
             touch /fake/in-place
+            touch -d "1 hour ago" /run/usbkvm.invocation
+            touch /run/usbkvm.detached
             {}
-            expect "build new, unit new, web UI embedded, starts 1""#,
+            expect "build new, unit new, web UI embedded, starts 1"
+            test -e /run/usbkvm.detached"#,
             publish("published"),
             deploy(true, false)
         ));
@@ -611,13 +620,14 @@ mod tests {
     #[ignore = "needs Docker"]
     fn a_crash_while_waiting_is_the_only_restart() {
         on_the_pi(&format!(
-            r#"touch /run/usbkvm-deployed
+            r#"touch /run/usbkvm-deployed /run/usbkvm.detached
             echo 'kill "$(cat /fake/pid)"
                 systemctl start usbkvm
                 touch -d "5 minutes ago" /run/usbkvm-deployed' > /fake/while-waiting
             {}
             expect "build new, unit new, web UI embedded, starts 2"
-            test "$(stat -c %Y /run/usbkvm-deployed)" -gt "$(date -d '1 minute ago' +%s)""#,
+            test "$(stat -c %Y /run/usbkvm-deployed)" -gt "$(date -d '1 minute ago' +%s)"
+            test ! -e /run/usbkvm.detached"#,
             deploy(true, false)
         ));
     }
