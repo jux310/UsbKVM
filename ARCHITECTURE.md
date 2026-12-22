@@ -273,7 +273,8 @@ Startup order (`main` and `run_until`): recording from `USBKVM_DL_RECORD`, SIGUS
 create), listeners bound, `Gadget::configure`, statistics logger, `Gadget::start`,
 receive loop thread (an error, a panic or an unexpected return ends the process with `abort`), `--attach` binds the UDC
 after 1 s, control loop until it returns or SIGTERM/SIGINT; on stop the USB control loop unbinds the
-UDC while it still reads ep0 events, then the process exits.
+UDC while it still reads ep0 events, then the process exits (with a capture running, once its
+queue is on the disk, 10 s at most).
 
 Web assets: `build.rs` embeds `target/web` (build it first with `cargo xtask web`; the build
 fails with that hint otherwise), served at their relative paths (`kvm/viewer.html`), text
