@@ -29,13 +29,19 @@ docker run --rm --platform linux/arm64 -v "$PWD":/w -w /w -e CARGO_TARGET_DIR=/t
   sh -c 'apt-get update -qq && apt-get install -y -qq libturbojpeg0-dev && cargo test --workspace --locked'
 ```
 
+The scripts that `cargo xtask deploy` runs on the Pi have tests of their own, which run them in containers with a fake daemon and systemctl:
+
+```shell
+cargo test -p xtask -- --ignored
+```
+
 ## Install and deploy
 
 - Settings of your machine go in `.env` at the repository root (copy `.env.example`; Git ignores it), or in the environment, which takes precedence. `cargo xtask` reads it.
 - New Raspberry Pi: write Raspberry Pi OS Lite 64-bit with cloud-init (Trixie or later) to the SD card, set `PI_USER`, `PI_PASSWORD`, `SSH_PUBKEY_FILE` and `WIFI_COUNTRY` (optionally `PI_HOSTNAME`, `PI_TIMEZONE` and `USBKVM_ARGS`), then `cargo xtask prepare-sd BOOTFS_DIR target/pi/usbkvm` sets up the user, SSH, the Wi-Fi country, the USB device mode, the unused parts off (Bluetooth, analog audio, camera and display probing, the 5 s at 1 GHz after every CPU burst) and the service for the first boot (and deletes those settings from the boot partition afterwards). No Wi-Fi network is saved: the Pi starts its setup access point (`UsbKVM`) and the web UI adds one.
 - Any Debian-based system: see [systemd](../systemd), which also lists the stream options.
 - Updates: `cargo xtask deploy [HOST]` (HOST defaults to `PI_HOSTNAME` with `.local`, the ssh user to `USBKVM_SSH_USER`, else `PI_USER`) builds `target/pi/usbkvm` from the checkout (as `cargo xtask build-pi`; `USBKVM_BIN=FILE` installs that file instead), copies it and the service units to the Pi, updates `config.txt` for the next boot and runs the new binary's self-test. It tries to restart in place first. If it needs to restart the service, it waits until at least five minutes after the last recorded USB re-plug or Pi boot (`FORCE=1` overrides that wait). `cargo xtask deploy --no-restart` stages the build for the next service start. `cargo xtask deploy --rollback` restores the saved binary, unit and web UI.
-- Web UI: the unit serves it from `/usr/share/usbkvm/www` (`--web-dir`). A binary deploy uploads `target/web` there and the service switches it in when it starts. For a web-only change, `cargo xtask deploy --web` builds and publishes the UI without restarting the daemon or re-plugging USB. The running daemon must serve that directory and use the same API types (`cargo xtask api-hash`, shown by `usbkvm --version`), and any pending binary deploy must finish first. Open pages pick up the UI on reload.
+- Web UI: after a binary deploy the daemon serves the copy it embeds. For a web-only change, `cargo xtask deploy --web` builds the UI (with the wasm32 target and the wasm-bindgen CLI, see [Build](#build)) and publishes it in `/usr/share/usbkvm/www` (`--web-dir`), which comes first, without restarting the daemon or re-plugging USB. The running daemon must serve that directory and use the same API types (`cargo xtask api-hash`, shown by `usbkvm --version`), and any pending binary deploy must finish first. Open pages pick up the UI on reload.
 - Extra daemon options for your host, such as its keyboard layout (`USBKVM_ARGS=--keyboard-layout kbdusx`), go to the Pi as the drop-in `/etc/systemd/system/usbkvm.service.d/local.conf`, which `prepare-sd` and every binary deploy write (and a deploy without `USBKVM_ARGS` removes; `--rollback` restores the one saved with that build).
 - With a password set, set `USBKVM_PASSWORD` for the deploy checks (it goes to the Pi over ssh's input, not on a command line).
 

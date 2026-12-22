@@ -694,7 +694,10 @@ Pi results of `examples/video_bench.rs` and the replay runs are in
   with playout delay 0 and that the session ends with its request.
 - USB: ConfigFS and FunctionFS setup is tested on the Pi with
   `usbg/examples/rstest.rs`, a second gadget that is never bound to the UDC.
-- Live: one deploy, after a Windows reboot, with `cargo xtask deploy`.
+- Deploy scripts: `cargo test -p xtask -- --ignored` runs what `cargo xtask deploy` runs on
+  the Pi in a container with a fake daemon and systemctl (`xtask/src/deploy/fake_pi.sh`).
+- Live: `cargo xtask deploy`, which restarts the daemon in place, or re-plugs USB once, at
+  least 5 minutes after the last time, and waits for the host to take the display.
 
 ## Build
 
@@ -706,8 +709,8 @@ Rust stage (arm64, glibc 2.36, `-C target-cpu=cortex-a53`) builds the
 glibc and libgcc. `cargo xtask deploy` runs that build and installs it after `usbkvm --self-test` passed on the
 Pi, and restarts in place (`systemctl reload`). When the reload fails it restarts the service
 (a re-plug, at most every 5 minutes: it waits until then). The build saved for `--rollback`
-is the running one, with the unit it started with (`/run/usbkvm.service`) and the web UI it
-serves; a daemon whose start left no such copy (an older unit, or unit edits not loaded)
+is the running one, with the unit it started with (`/run/usbkvm.service`) and the web UI
+published with `--web` it serves, if any (a binary deploy goes back to the embedded one); a daemon whose start left no such copy (an older unit, or unit edits not loaded)
 leaves the saved pair as it is. `cargo xtask deploy --rollback` restores the previous build saved on the Pi the
 same way.
 
