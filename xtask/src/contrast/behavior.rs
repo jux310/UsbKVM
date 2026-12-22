@@ -54,6 +54,17 @@ fn wait(what: &str, done: impl Fn() -> bool) -> Result<(), String> {
     Ok(())
 }
 
+/// Waits for the page to show the [`H264_PEER`]'s stream. A failure says how far WebRTC got,
+/// which depends on the machine: its network and Chrome's encoder.
+fn live_h264(page: &Page) -> Result<(), String> {
+    const PEER: &str = "(async () => { const pc = window.h264Peer; if (!pc) return 'no peer'; \
+        const stats = [...(await pc.getStats()).values()], sent = stats.find(s => s.type === 'outbound-rtp') ?? {}; \
+        return [document.body.dataset.videoState, videoCodecStatus.textContent, pc.connectionState, `ICE ${pc.iceConnectionState}`, \
+            `${sent.framesEncoded} frames encoded`, `${sent.framesSent} sent`, \
+            ...(pc.localDescription?.sdp.match(/^a=candidate.*$/gm) ?? [])].join(', '); })()";
+    page.wait_for(LIVE_H264, SOON).map_err(|e| format!("{e} ({})", page.evaluate(PEER).map_or_else(|e| e, |peer| peer.to_string())))
+}
+
 /// Makes the page's timeouts of the given lengths (ms) take another time.
 fn change_timeouts(page: &Page, timeouts: &[(u32, u32)]) -> Result<(), String> {
     page.run_first(&format!(
@@ -72,13 +83,13 @@ fn outage_keeps_h264(page: &Page, url: &str, state: &State) -> Result<(), String
     page.run_first(H264_PEER)?;
     change_timeouts(page, &[(1000, 50), (2000, 50), (4000, 50), (8000, 50)])?;
     page.navigate(url)?;
-    page.wait_for(LIVE_H264, SOON)?;
+    live_h264(page)?;
     state.set_down(true);
     state.end_streams();
     // The first stream, and four tries that get no answer.
     wait("tries of H.264 during the outage", || state.requests("/kvm/screen.webrtc") >= 5)?;
     state.set_down(false);
-    page.wait_for(LIVE_H264, SOON)
+    live_h264(page)
 }
 
 fn h264_returns_after_jpeg(page: &Page, url: &str, state: &State) -> Result<(), String> {
@@ -87,7 +98,7 @@ fn h264_returns_after_jpeg(page: &Page, url: &str, state: &State) -> Result<(), 
     page.wait_for(LIVE_JPEG, SOON)?;
     state.set_h264(true);
     state.end_streams();
-    page.wait_for(LIVE_H264, SOON)
+    live_h264(page)
 }
 
 fn hidden_tab(page: &Page, url: &str, state: &State) -> Result<(), String> {
@@ -101,11 +112,11 @@ fn hidden_tab(page: &Page, url: &str, state: &State) -> Result<(), String> {
         return Err("a page loaded in a hidden tab asked for the screen".into());
     }
     page.show()?;
-    page.wait_for(LIVE_H264, SOON)?;
+    live_h264(page)?;
     page.hide()?;
     wait("the stream to stop in the hidden tab", || state.screen_streams() == 0)?;
     page.show()?;
-    page.wait_for(LIVE_H264, SOON)
+    live_h264(page)
 }
 
 fn wake_lock(page: &Page, url: &str, _state: &State) -> Result<(), String> {
@@ -127,10 +138,10 @@ fn no_dead_listeners(page: &Page, url: &str, state: &State) -> Result<(), String
     page.run_first(H264_PEER)?;
     page.run_first("window.pageErrors = []; addEventListener('error', e => pageErrors.push(e.message))")?;
     page.navigate(url)?;
-    page.wait_for(LIVE_H264, SOON)?;
+    live_h264(page)?;
     state.end_streams();
     page.wait_for("document.body.dataset.videoState !== 'live'", SOON)?;
-    page.wait_for(LIVE_H264, SOON)?;
+    live_h264(page)?;
     page.evaluate("document.dispatchEvent(new Event('visibilitychange')); if (pageErrors.length) throw Error(pageErrors.join())").map(|_| ())
 }
 

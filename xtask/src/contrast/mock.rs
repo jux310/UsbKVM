@@ -145,7 +145,7 @@ pub const H264_PEER: &str = r#"(() => {
     const canvas = Object.assign(document.createElement('canvas'), {width: 640, height: 360}), g = canvas.getContext('2d');
     let n = 0;
     const timer = setInterval(() => { g.fillStyle = `hsl(${n++ % 360} 80% 50%)`; g.fillRect(0, 0, 640, 360); }, 50);
-    const pc = new RTCPeerConnection();
+    const pc = window.h264Peer = new RTCPeerConnection();
     const stop = () => { clearInterval(timer); pc.close(); };
     init.signal.addEventListener('abort', stop);
     await pc.setRemoteDescription({type: 'offer', sdp: JSON.parse(init.body).sdp});

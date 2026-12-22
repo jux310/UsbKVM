@@ -74,6 +74,9 @@ impl Browser {
         let mut command = Command::new(&chrome);
         command
             .args(["--headless", "--remote-debugging-pipe", "--no-first-run", "--no-default-browser-check", "--hide-scrollbars", "--mute-audio"])
+            // WebRTC within a page by plain addresses: a random .local name is looked up by
+            // multicast, which macOS keeps from a program without the Local Network permission.
+            .arg("--disable-features=WebRtcHideLocalIpsWithMdns")
             .arg(format!("--user-data-dir={}", profile.display()))
             .arg("about:blank")
             .stdin(Stdio::null())
