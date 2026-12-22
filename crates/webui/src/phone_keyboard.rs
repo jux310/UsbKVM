@@ -12,6 +12,8 @@ const NO_BREAK_SPACE: u16 = 0xA0;
 /// The text of the field that the remote computer has too, in UTF-16.
 pub struct Field {
     typed: Vec<u16>,
+    /// The length of what the remote cursor moved away from: it can no longer be corrected.
+    settled: usize,
 }
 
 /// The keys that repeat an edit, and the characters the layout has no keys for.
@@ -23,12 +25,13 @@ pub struct Edit {
 
 impl Default for Field {
     fn default() -> Self {
-        Self { typed: EMPTY.encode_utf16().collect() }
+        Self { typed: EMPTY.encode_utf16().collect(), settled: 0 }
     }
 }
 
 impl Field {
-    /// The field now holds `value`: Backspace for each character gone, then the new ones.
+    /// The field now holds `value`: Backspace for each character gone, then the new ones. A
+    /// correction of what [`settle`](Self::settle) left behind types only what ends the word.
     pub fn edit(&mut self, value: &str, layout: &KeyboardLayout) -> Edit {
         let value: Vec<u16> = value.encode_utf16().collect();
         let mut missing = Vec::new();
@@ -38,10 +41,26 @@ impl Field {
         let typed: Vec<u16> = value.iter().enumerate().filter(|(i, _)| !missing.contains(i)).map(|(_, unit)| *unit).collect();
 
         let same = self.typed.iter().zip(&typed).take_while(|(a, b)| a == b).count();
-        let mut codes = vec![vec![keys::BACKSPACE]; self.typed.len() - same];
-        codes.extend(keys::hid_codes_from_text(&typed[same..], layout, &mut Vec::new()));
+        let (gone, new) = if same >= self.settled || same == typed.len() {
+            // A text cut short is the work of Backspace, which deletes wherever the cursor is now.
+            (self.typed.len() - same, &typed[same..])
+        } else {
+            let end = end_of_word(&typed);
+            (0, if typed[end..] == self.typed[end_of_word(&self.typed)..] { &[][..] } else { &typed[end..] })
+        };
+        let mut codes = vec![vec![keys::BACKSPACE]; gone];
+        codes.extend(keys::hid_codes_from_text(new, layout, &mut Vec::new()));
+        if same < self.settled {
+            self.settled = typed.len() - new.len();
+        }
         self.typed = typed;
         Edit { codes, unsupported: keys::characters_at(&value, &missing) }
+    }
+
+    /// A click or another key may have moved the remote cursor: what the field holds stays there
+    /// as it is, whatever the keyboard makes of it later.
+    pub fn settle(&mut self) {
+        self.settled = self.typed.len();
     }
 
     /// No word is in progress, so the field can be emptied. Until then the keyboard may still
@@ -50,6 +69,12 @@ impl Field {
         let start: Vec<u16> = EMPTY.encode_utf16().collect();
         !self.typed.starts_with(&start) || self.typed.last().is_none_or(|&unit| char::from_u32(unit.into()).is_some_and(char::is_whitespace))
     }
+}
+
+/// Where the spaces and punctuation at the end of `text` start.
+fn end_of_word(text: &[u16]) -> usize {
+    let is_letter = |unit: &u16| char::from_u32((*unit).into()).is_none_or(char::is_alphanumeric);
+    text.iter().rposition(is_letter).map_or(0, |last| last + 1)
 }
 
 #[cfg(test)]
@@ -98,6 +123,33 @@ mod tests {
         assert!(!field.between_words());
         assert_eq!(keys_of(&mut field, "the "), "<<he ");
         assert_eq!(keys_of(&mut field, "the \n"), "\n");
+    }
+
+    #[test]
+    fn a_word_the_cursor_left_is_not_corrected() {
+        // "tehran" could as well be typed on: its letters go to the new place.
+        for (corrected, sent) in [("the", ""), ("the ", " "), ("a ", " "), ("tehran ", "ran "), ("the\n", "\n")] {
+            let mut field = Field::default();
+            keys_of(&mut field, "teh");
+            field.settle();
+            assert_eq!(keys_of(&mut field, corrected), sent, "{corrected}");
+            assert_eq!(keys_of(&mut field, &format!("{corrected}x")), "x", "{corrected}");
+        }
+    }
+
+    #[test]
+    fn what_follows_a_word_the_cursor_left_is_still_edited() {
+        let mut field = Field::default();
+        keys_of(&mut field, "teh");
+        field.settle();
+        assert_eq!(keys_of(&mut field, "tehx"), "x");
+        assert_eq!(keys_of(&mut field, "tehy"), "<y");
+        assert_eq!(keys_of(&mut field, "they"), "");
+        assert_eq!(keys_of(&mut field, "they "), " ");
+        // Backspace deletes where the cursor is now.
+        assert_eq!(keys_of(&mut field, "the"), "<<");
+        assert_eq!(keys_of(&mut field, "th"), "<");
+        assert_eq!(keys_of(&mut field, "this"), "is");
     }
 
     #[test]

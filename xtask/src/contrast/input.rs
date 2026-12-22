@@ -28,7 +28,8 @@ struct Case {
     check: Check,
 }
 
-const TEXT_WITH_CAPS_LOCK: &str = "text with Caps Lock on";
+/// How the names of the checks end that run with Caps Lock on at the remote computer.
+const CAPS_LOCK_ON: &str = "with Caps Lock on";
 
 const CASES: &[Case] = &[
     Case { name: "typing order", phone: false, platform: "Win32", check: typing_order },
@@ -39,9 +40,11 @@ const CASES: &[Case] = &[
     Case { name: "drag past the image", phone: false, platform: "Win32", check: drag_past_the_image },
     Case { name: "wheel", phone: false, platform: "Win32", check: wheel },
     Case { name: "layout that failed to load", phone: false, platform: "Win32", check: layout_retry },
-    Case { name: TEXT_WITH_CAPS_LOCK, phone: false, platform: "Win32", check: text_with_caps_lock },
+    Case { name: "text with Caps Lock on", phone: false, platform: "Win32", check: text_with_caps_lock },
     Case { name: "full screen", phone: false, platform: "Win32", check: full_screen },
     Case { name: "phone keyboard", phone: true, platform: "Linux armv8l", check: phone_keyboard },
+    Case { name: "phone shortcut with Caps Lock on", phone: true, platform: "Linux armv8l", check: phone_shortcut },
+    Case { name: "phone correction after the cursor moved", phone: true, platform: "Linux armv8l", check: phone_correction },
     Case { name: "three-finger tap", phone: true, platform: "Linux armv8l", check: three_finger_tap },
     Case { name: "touch gestures", phone: true, platform: "Linux armv8l", check: touch_gestures },
 ];
@@ -51,7 +54,7 @@ pub fn run(browser: &Browser, origin: &str, state: &State) -> Result<usize, Stri
     let mut failures = Vec::new();
     for case in CASES {
         state.set(true, false, false, false, false, false);
-        state.set_caps_lock(case.name == TEXT_WITH_CAPS_LOCK);
+        state.set_caps_lock(case.name.ends_with(CAPS_LOCK_ON));
         let page = browser.new_page(if case.phone { (390, 844) } else { (1280, 832) }, case.phone, "light")?;
         let viewer = Viewer { page: &page, state };
         if let Err(e) = viewer.open(origin, case).and_then(|()| (case.check)(&viewer)) {
@@ -148,6 +151,34 @@ impl Viewer<'_> {
     fn center(&self, id: &str) -> Result<(f64, f64), String> {
         let [x, y, w, h] = self.rect(id)?;
         Ok((x + w / 2.0, y + h / 2.0))
+    }
+
+    fn tap(&self, id: &str) -> Result<(), String> {
+        let (x, y) = self.center(id)?;
+        self.touch("touchStart", &[(x, y)])?;
+        self.touch("touchEnd", &[])
+    }
+
+    /// Taps a key of the keys panel, once it is done with the last tap.
+    fn tap_key(&self, vkey: &str) -> Result<(), String> {
+        let key = format!("document.querySelector('[data-vkey=\"{vkey}\"]')");
+        self.page.wait_for(&format!("!{key}.classList.contains('async-running')"), DEADLINE)?;
+        self.page.evaluate(&format!("{key}.id = 'tappedKey'"))?;
+        self.tap("tappedKey")?;
+        self.page.evaluate("document.getElementById('tappedKey').removeAttribute('id')").map(|_| ())
+    }
+
+    fn open_phone_keyboard(&self) -> Result<(), String> {
+        self.tap("softKeyboardButton")?;
+        self.page.wait_for("document.activeElement.id === 'phoneKeyboard'", DEADLINE)
+    }
+
+    fn compose(&self, text: &str) -> Result<(), String> {
+        self.page.call("Input.imeSetComposition", json!({"text": text, "selectionStart": text.len(), "selectionEnd": text.len()})).map(|_| ())
+    }
+
+    fn insert_text(&self, text: &str) -> Result<(), String> {
+        self.page.call("Input.insertText", json!({"text": text})).map(|_| ())
     }
 
     fn leave_window(&self) -> Result<(), String> {
@@ -265,7 +296,13 @@ fn layout_retry(v: &Viewer) -> Result<(), String> {
 fn text_with_caps_lock(v: &Viewer) -> Result<(), String> {
     v.page.wait_for("document.getElementById('caps-lock').classList.contains('locked')", DEADLINE)?;
     send_text(v, "hI1")?;
-    v.expect_keys(&[(225, true), (11, true), (11, false), (225, false), (12, true), (12, false), (30, true), (30, false)])
+    v.expect_keys(&[(225, true), (11, true), (11, false), (225, false), (12, true), (12, false), (30, true), (30, false)])?;
+    // With Ctrl held it is a shortcut, not text.
+    v.key("rawKeyDown", "ControlLeft", "Control", CTRL)?;
+    v.expect_keys(&[(224, true)])?;
+    v.page.wait_for("!document.getElementById('type-text-send').classList.contains('async-running')", DEADLINE)?;
+    v.page.evaluate("document.getElementById('type-text').value = 'c'; document.getElementById('type-text-send').click()")?;
+    v.expect_keys(&[(6, true), (6, false)])
 }
 
 fn full_screen(v: &Viewer) -> Result<(), String> {
@@ -277,21 +314,15 @@ fn full_screen(v: &Viewer) -> Result<(), String> {
 }
 
 fn phone_keyboard(v: &Viewer) -> Result<(), String> {
-    let tap = |id: &str| {
-        let (x, y) = v.center(id)?;
-        v.touch("touchStart", &[(x, y)])?;
-        v.touch("touchEnd", &[])
-    };
     let layout = "['screen-canvas', 'key-panel'].map(id => JSON.stringify(document.getElementById(id).getBoundingClientRect())).join()";
     let before = v.page.evaluate(layout)?;
-    tap("softKeyboardButton")?;
-    v.page.wait_for("document.activeElement.id === 'phoneKeyboard'", DEADLINE)?;
+    v.open_phone_keyboard()?;
     if v.page.evaluate(layout)? != before {
         return Err("the phone keyboard's field moved the layout".into());
     }
 
     // A keyboard that inserts characters.
-    v.page.call("Input.insertText", json!({"text": "a"}))?;
+    v.insert_text("a")?;
     v.expect_keys(&[(4, true), (4, false)])?;
     // A real one, whose key codes stay on this side.
     v.page.call("Input.dispatchKeyEvent", json!({"type": "keyDown", "code": "KeyB", "key": "b", "text": "b"}))?;
@@ -299,9 +330,9 @@ fn phone_keyboard(v: &Viewer) -> Result<(), String> {
     v.expect_keys(&[(5, true), (5, false)])?;
     // One that composes words, and changes its mind.
     for text in ["h", "he", "ha"] {
-        v.page.call("Input.imeSetComposition", json!({"text": text, "selectionStart": text.len(), "selectionEnd": text.len()}))?;
+        v.compose(text)?;
     }
-    v.page.call("Input.insertText", json!({"text": "hat "}))?;
+    v.insert_text("hat ")?;
     v.expect_keys(&[
         (11, true),
         (11, false),
@@ -322,19 +353,49 @@ fn phone_keyboard(v: &Viewer) -> Result<(), String> {
     v.expect_keys(&[(42, true), (42, false), (40, true), (40, false)])?;
 
     // A key of the panel leaves the keyboard open and holds for what it types.
-    let ctrl = "document.querySelector('[data-vkey=\"ControlLeft:toggle\"]')";
-    v.page.evaluate(&format!("{ctrl}.id = 'ctrlKey'"))?;
-    tap("ctrlKey")?;
+    v.tap_key("ControlLeft:toggle")?;
     v.expect_keys(&[(224, true)])?;
-    v.page.call("Input.insertText", json!({"text": "c"}))?;
+    v.insert_text("c")?;
     v.expect_keys(&[(6, true), (6, false)])?;
-    v.page.wait_for(&format!("!{ctrl}.classList.contains('async-running')"), DEADLINE)?;
-    tap("ctrlKey")?;
+    v.tap_key("ControlLeft:toggle")?;
     v.expect_keys(&[(224, false)])?;
     v.page.wait_for("document.activeElement.id === 'phoneKeyboard'", DEADLINE)?;
 
-    tap("softKeyboardButton")?;
+    v.tap("softKeyboardButton")?;
     v.page.wait_for("document.activeElement.id === 'screen-canvas'", DEADLINE)
+}
+
+fn phone_shortcut(v: &Viewer) -> Result<(), String> {
+    v.page.wait_for("document.getElementById('caps-lock').classList.contains('locked')", DEADLINE)?;
+    v.open_phone_keyboard()?;
+    v.insert_text("c")?;
+    v.expect_keys(&[(225, true), (6, true), (6, false), (225, false)])?;
+    // Ctrl+C, not Ctrl+Shift+C.
+    v.tap_key("ControlLeft:toggle")?;
+    v.expect_keys(&[(224, true)])?;
+    v.insert_text("c")?;
+    v.expect_keys(&[(6, true), (6, false)])
+}
+
+fn phone_correction(v: &Viewer) -> Result<(), String> {
+    let teh = [(23, true), (23, false), (8, true), (8, false), (11, true), (11, false)];
+    v.open_phone_keyboard()?;
+    v.compose("teh")?;
+    v.expect_keys(&teh)?;
+    v.tap("screen-canvas")?;
+    v.expect_mouse(&[json!({"left": true}), json!({"left": false})])?;
+    // The word stays as it is where it was typed: only the space is new.
+    v.insert_text("the ")?;
+    v.expect_keys(&[(44, true), (44, false)])?;
+
+    // A key of the panel moves the cursor too (here, into the Start menu).
+    v.compose("teh")?;
+    v.expect_keys(&teh)?;
+    v.tap_key("MetaLeft")?;
+    v.expect_keys(&[(227, true), (227, false)])?;
+    v.compose("the")?;
+    v.compose("thex")?;
+    v.expect_keys(&[(27, true), (27, false)])
 }
 
 fn three_finger_tap(v: &Viewer) -> Result<(), String> {

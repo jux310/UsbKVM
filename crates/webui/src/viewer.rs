@@ -22,7 +22,7 @@ use crate::dom::{
     query_all, set_timeout, sleep, spawn, targets, toggle_class, window,
 };
 use crate::http::{Req, Res, fetch};
-use crate::input_queue::{Hooks as InputHooks, InputQueue};
+use crate::input_queue::{Hooks as InputHooks, Input, InputQueue};
 use crate::keys::{self, KeyboardLayout, MODIFIER_USAGES};
 use crate::notice;
 use crate::overlay::{self, on_screen_size_changed};
@@ -419,10 +419,7 @@ fn on_keyboard_key(event: &KeyboardEvent, is_down: bool) {
             debug(|| format!("{} {}", if is_down { "charinput:keydown" } else { "charinput:keyup" }, key_event_description(event)));
             return;
         }
-        // The key may move the remote cursor away from the word in the field.
-        if !a.phone_composing.get() {
-            clear_phone_field();
-        }
+        leave_phone_word();
     }
 
     event.prevent_default();
@@ -451,6 +448,33 @@ fn clear_phone_field() {
     }
     let end = phone_keyboard::EMPTY.encode_utf16().count() as u32;
     let _ = field.set_selection_range(end, end);
+}
+
+fn phone_keyboard_open() -> bool {
+    document().active_element().is_some_and(|e| e == **app().phone_keyboard)
+}
+
+/// A click or a key may move the remote cursor away from the word in the field, which can then
+/// not be corrected. The field is emptied, unless the keyboard is composing the word in it.
+fn leave_phone_word() {
+    if !phone_keyboard_open() {
+        return;
+    }
+    if app().phone_composing.get() {
+        app().phone_field.borrow_mut().settle();
+    } else {
+        clear_phone_field();
+    }
+}
+
+/// `codes` as key events, for the state of Caps Lock at the remote computer. While a modifier
+/// is held they are a shortcut, which the Shift that undoes Caps Lock would change.
+fn typed_events(codes: Vec<Vec<u8>>, layout: &str, modifier_held: bool) -> Vec<KeyEvent> {
+    keys::codes_to_events(&keys::for_caps_lock(codes, layout, app().caps_lock.get() && !modifier_held))
+}
+
+fn modifier_held() -> bool {
+    app().keyboard.pressed().iter().any(|usage| MODIFIER_USAGES.contains(usage))
 }
 
 /// Repeats on the remote computer what the phone keyboard changed in its field.
@@ -487,8 +511,7 @@ fn on_phone_input() {
         notice::show(&format!("The remote layout cannot type {}", edit.unsupported));
     }
     if !edit.codes.is_empty() {
-        let codes = keys::for_caps_lock(edit.codes, &id, a.caps_lock.get());
-        spawn(send_keys_with_update(keys::codes_to_events(&codes)));
+        spawn(send_keys_with_update(typed_events(edit.codes, &id, modifier_held())));
     }
     if !a.phone_composing.get() && a.phone_field.borrow().between_words() {
         clear_phone_field();
@@ -516,7 +539,7 @@ async fn type_text(text: &str, release_held: bool) -> bool {
     let text: Vec<u16> = text.replace("\r\n", "\n").replace('\r', "\n").encode_utf16().collect();
     let mut unsupported = Vec::new();
     let codes = keys::hid_codes_from_text(&text, &layout, &mut unsupported);
-    let typed = keys::codes_to_events(&keys::for_caps_lock(codes, &id, a.caps_lock.get()));
+    let typed = typed_events(codes, &id, !release_held && modifier_held());
     if !unsupported.is_empty() {
         notice::show(&format!("Nothing sent: the remote layout cannot type {}", keys::characters_at(&text, &unsupported)));
         return false;
@@ -677,6 +700,9 @@ fn absolute_position() -> (Option<i16>, Option<i16>) {
 
 /// Sends pointer events, reporting failures (once per message) instead of dropping them silently.
 async fn send_pointer(events: Vec<PointerEventItem>) {
+    if events.iter().flat_map(Input::changes).any(|(_, is_down)| is_down) {
+        leave_phone_word();
+    }
     if let Err(e) = app().mouse.send(events).await {
         notice::show(&format!("Mouse input failed: {e}"));
     }
@@ -1212,7 +1238,10 @@ fn init() {
                 }
                 let events = keys::sequence_events(&vkey, &a.keyboard.held(), Some(20));
                 match events {
-                    Ok(events) => send_keys_with_update(events).await,
+                    Ok(events) => {
+                        leave_phone_word();
+                        send_keys_with_update(events).await;
+                    }
                     Err(e) => console_error(&e),
                 }
             }
@@ -1225,8 +1254,7 @@ fn init() {
         if !a.keyboard_usable() {
             return;
         }
-        let open = document().active_element().is_some_and(|e| e == **a.phone_keyboard);
-        let _ = if open { a.screen_canvas.focus() } else { a.phone_keyboard.focus() };
+        let _ = if phone_keyboard_open() { a.screen_canvas.focus() } else { a.phone_keyboard.focus() };
     };
     // A key of the panel does not take the focus from the screen, which would close the keyboard.
     for button in a.virtual_keys.iter().map(|(button, _)| button).chain([&a.soft_keyboard_button]) {
