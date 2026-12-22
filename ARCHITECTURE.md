@@ -476,7 +476,8 @@ ioctls, mmap and poll. libturbojpeg is linked statically from `libturbojpeg.a`
 `libturbojpeg.so`. The V4L2 encoder (`src/v4l2.rs`) declares the structs and ioctl
 numbers of `linux/videodev2.h` it uses, and a test pins their sizes, offsets and
 numbers to the arm64 kernel header; it handles the bcm2835 firmware quirks. On the
-Pi `video_bench hw` gives the numbers in `docs/results.md`. Off Linux the V4L2
+Pi `video_bench hw` gives the numbers in `docs/results.md` and `video_bench bars`
+shows which YCbCr matrix the firmware converts with. Off Linux the V4L2
 calls fail with `ENODEV`.
 
 ### Decoder side

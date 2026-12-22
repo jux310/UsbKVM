@@ -6,6 +6,8 @@
 //!                                               between consecutive frames
 //!   video_bench hw [FRAME.raw WIDTH HEIGHT] [OUTDIR]
 //!                                               V4L2 H.264
+//!   video_bench bars [OUTDIR]                   V4L2 H.264 of flat colour bars, to tell
+//!                                               which YCbCr matrix the firmware uses
 //!   video_bench publisher [SECONDS]            publisher + rect hub (+ H.264) on a
 //!                                               synthetic scrolling source
 //!
@@ -28,9 +30,10 @@ fn main() {
         Some("jpeg") => jpeg(&args[1..]),
         Some("jpeg-seq") => jpeg_seq(&args[1..]),
         Some("hw") => hw(&args[1..]),
+        Some("bars") => bars(args.get(1).map_or("/tmp", String::as_str)),
         Some("publisher") => publisher(args.get(1).and_then(|s| s.parse().ok()).unwrap_or(5)),
         _ => {
-            eprintln!("usage: video_bench jpeg|jpeg-seq|hw|publisher ...");
+            eprintln!("usage: video_bench jpeg|jpeg-seq|hw|bars|publisher ...");
             std::process::exit(2);
         }
     }
@@ -348,6 +351,39 @@ fn hw(args: &[String]) {
         }
     }
     println!("hw checks: {}", if ok { "OK" } else { "FAILED" });
+}
+
+/// Five flat bars (red, green, blue, the Windows accent blue, grey) from the hardware
+/// encoder, with the YCbCr values each matrix would give them. `ffmpeg` prints the ones in
+/// the stream, without converting them.
+fn bars(out_dir: &str) {
+    const BAR: usize = 256;
+    let colors = [(255, 0, 0), (0, 255, 0), (0, 0, 255), (0x00, 0x78, 0xd4), (128, 128, 128)].map(|(r, g, b)| rgb565(r, g, b));
+    let (w, h) = (BAR * colors.len(), 720);
+    let pixels: Vec<u16> = (0..w * h).map(|i| colors[i % w / BAR]).collect();
+    let options = V4l2Options { bitrate: 6_000_000, fps: 30, idr_period: 0, ..V4l2Options::default() };
+    let mut encoder = match V4l2Encoder::open(&options) {
+        Ok(encoder) => encoder,
+        Err(e) => return println!("H.264: {e}"),
+    };
+    let (au, _) = encoder.encode(video::as_le_bytes(&pixels), w, h, w * 2, false).unwrap();
+    let path = format!("{out_dir}/bars.h264");
+    std::fs::write(&path, au).unwrap();
+    println!("{path}: {w}x{h}, one IDR. Limited range YCbCr of red, green, blue, 0078d4 and grey, all Y, then Cb, then Cr:");
+    for (name, kr, kb) in [("BT.601", 0.299, 0.114), ("BT.709", 0.2126, 0.0722)] {
+        let planes = colors.map(|color| ycbcr(color, kr, kb));
+        println!("{name}: {:?}", [0, 1, 2].map(|plane| planes.map(|p| p[plane])));
+    }
+    println!("in the stream: ffmpeg -v error -i {path} -vf scale=5:1:flags=neighbor,format=yuv444p -f rawvideo - | od -An -tu1");
+}
+
+/// Limited range YCbCr of an RGB565 pixel, its channels expanded by bit replication as the
+/// firmware does.
+fn ycbcr(pixel: u16, kr: f64, kb: f64) -> [u8; 3] {
+    let (r, g, b) = (pixel >> 11, pixel >> 5 & 0x3f, pixel & 0x1f);
+    let [r, g, b] = [r << 3 | r >> 2, g << 2 | g >> 4, b << 3 | b >> 2].map(|v| v as f64 / 255.0);
+    let y = kr * r + (1.0 - kr - kb) * g + kb * b;
+    [16.0 + 219.0 * y, 128.0 + 112.0 * (b - y) / (1.0 - kb), 128.0 + 112.0 * (r - y) / (1.0 - kr)].map(|v| v.round() as u8)
 }
 
 /// A synthetic host: scrolls an 800x600 window of a 1280x1024 desktop, each frame in
