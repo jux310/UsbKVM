@@ -111,8 +111,7 @@ pub struct HidConfig<'a> { subclass, protocol, no_out_endpoint, report_length, r
 pub mod attr;        // hex16, hex8, int, line, parse_hex, parse_int, parse_dev, lang_dir
 
 // udc
-pub enum State { Unknown, NotAttached, Attached, Powered, Reconnecting, Unauthenticated, Default, Address, Configured, Suspended }
-pub fn names() -> io::Result<Vec<String>>; pub fn state(udc: &str) -> io::Result<State>;
+pub fn names() -> io::Result<Vec<String>>; pub fn state(udc: &str) -> io::Result<String>; // "configured", "not attached"...
 pub fn soft_connect(udc: &str, connect: bool) -> io::Result<()>;
 
 // devutils

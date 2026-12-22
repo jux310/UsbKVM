@@ -145,9 +145,9 @@ pub enum UdcState {
 }
 
 impl UdcState {
-    /// Parses the content of the sysfs `state` file (trailing newline allowed).
+    /// Parses what the sysfs `state` file says.
     pub fn parse(value: &str) -> Self {
-        match value.trim_end_matches('\n') {
+        match value {
             "not attached" => Self::NotAttached,
             "attached" => Self::Attached,
             "powered" => Self::Powered,
@@ -266,8 +266,6 @@ pub struct Statistics {
     pub total_h264_latency_samples: u64,
 }
 
-impl Statistics {}
-
 /// Source of the statistics counters (decoder, publisher, hubs).
 pub trait StatisticsSource: Send + Sync + 'static {
     fn snapshot(&self) -> Statistics;
@@ -337,4 +335,19 @@ pub struct Platform {
     pub usb: Arc<dyn Usb>,
     pub stats: Arc<dyn StatisticsSource>,
     pub gadget: Box<dyn Gadget>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn udc_states() {
+        assert_eq!(UdcState::parse("configured"), UdcState::Configured);
+        assert_eq!(UdcState::parse("not attached"), UdcState::NotAttached);
+        assert_eq!(UdcState::parse("suspended"), UdcState::Suspended);
+        assert_eq!(UdcState::parse("weird"), UdcState::Unknown);
+        assert!(UdcState::Configured.is_attached() && UdcState::Attached.is_attached());
+        assert!(!UdcState::Suspended.is_attached() && !UdcState::Powered.is_attached());
+    }
 }

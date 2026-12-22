@@ -87,19 +87,7 @@ fn ignored(e: &io::Error) -> bool {
 }
 
 fn udc_state(udc: &str) -> io::Result<UdcState> {
-    use usbg::udc::State as S;
-    Ok(match usbg::udc::state(udc)? {
-        S::Unknown => UdcState::Unknown,
-        S::NotAttached => UdcState::NotAttached,
-        S::Attached => UdcState::Attached,
-        S::Powered => UdcState::Powered,
-        S::Reconnecting => UdcState::Reconnecting,
-        S::Unauthenticated => UdcState::Unauthenticated,
-        S::Default => UdcState::Default,
-        S::Address => UdcState::Address,
-        S::Configured => UdcState::Configured,
-        S::Suspended => UdcState::Suspended,
-    })
+    Ok(UdcState::parse(&usbg::udc::state(udc)?))
 }
 
 /// The UDC and the DisplayLink function state.
@@ -438,7 +426,7 @@ impl Gadget for UsbGadget {
                 Ok(())
             }),
             control: Box::new(move |stop: StopToken| {
-                let mut handler = DlControl { shared, constants, usb, hooks, udc_errors: 0 };
+                let mut handler = DlControl { shared, constants, usb, hooks };
                 let result = control_loop(&mut ep0, &mut handler, &stop);
                 if stop.is_stopped() {
                     detach(&gadget, &mut ep0, &mut handler);
@@ -601,7 +589,6 @@ struct DlControl {
     constants: Constants,
     usb: Arc<UsbState>,
     hooks: Hooks,
-    udc_errors: u64,
 }
 
 impl ControlHandler for DlControl {
@@ -632,10 +619,7 @@ impl ControlHandler for DlControl {
         logger::debug(|| format!("FunctionFS state changed ({event:?}): bound={} enabled={} suspended={}", state.bound, state.enabled, state.suspended));
         match udc_state(&self.usb.udc) {
             Ok(s) => self.hooks.usb_state(s),
-            Err(e) => {
-                self.udc_errors += 1;
-                logger::error_with("Error while monitoring USB state", &e);
-            }
+            Err(e) => logger::error_with("Error while monitoring USB state", &e),
         }
     }
 
