@@ -13,9 +13,10 @@
 //! u16, flags as u32 with bit 0 = keyframe, then the access unit length as u32) followed
 //! by one Annex B access unit ([`crate::wire::h264_header`]).
 //!
-//! A joining viewer, a viewer that asked for one after a decode error and a viewer whose
-//! queue overflowed (4 frames) get a forced IDR, at most one per second; until then they
-//! get nothing, since a P-frame without its references is useless.
+//! A joining viewer, a decode error in a browser and a viewer whose queue overflowed
+//! (4 frames) cause a forced IDR, at most one per second. Until then the viewers that joined
+//! or overflowed get nothing, since a P-frame without its references is useless; after a
+//! decode error the P-frames go on, since the other viewers can use them.
 
 use crate::stats::{self, Counter};
 use crate::store::FrameStore;
@@ -149,9 +150,6 @@ impl Inner {
                 return;
             }
             state.key_frame_requested = true;
-            for subscriber in &mut state.subscribers {
-                subscriber.needs_key_frame = true;
-            }
         }
         self.wake.set();
     }
@@ -252,7 +250,10 @@ fn encode_failed(inner: &Inner, failures: &mut u32, e: io::Error) -> io::Result<
     if *failures >= 3 {
         return Err(e);
     }
-    inner.request_key_frame();
+    // No viewer can use a P-frame after a lost one.
+    for subscriber in &mut lock(&inner.state).subscribers {
+        subscriber.needs_key_frame = true;
+    }
     Ok(())
 }
 
@@ -378,7 +379,7 @@ pub struct H264Subscription {
 
 impl H264Subscription {
     /// The next access unit with its header; `None` when the stream ended.
-    pub fn next(&self) -> impl Future<Output = Option<H264Packet>> + '_ {
+    pub fn next(&self) -> impl Future<Output = Option<H264Packet>> {
         poll_fn(|cx| {
             let mut state = lock(&self.hub.state);
             let Some(subscriber) = state.subscribers.iter_mut().find(|s| s.id == self.id) else {
@@ -549,13 +550,25 @@ mod tests {
         inner.deliver(frame(false));
         assert_eq!(viewers(), [(true, MAX_QUEUED_FRAMES), (false, 3)]);
 
-        // A requested keyframe is pending until one is delivered.
+        // A requested keyframe is pending until one is delivered; until then the viewers
+        // that are up to date still get P-frames.
         lock(&inner.state).subscribers[0].queue.clear();
         inner.request_key_frame();
-        assert_eq!(inner.ready_state(), Some((true, false)));
+        assert_eq!(inner.ready_state(), Some((true, true)));
+        inner.deliver(frame(false));
+        assert_eq!(viewers(), [(true, 0), (false, 4)]);
         inner.deliver(frame(true));
         assert!(!lock(&inner.state).key_frame_requested);
-        assert_eq!(viewers(), [(false, 1), (false, 4)]);
+        assert_eq!(viewers(), [(false, 1), (true, 4)]);
+
+        // A failed encode lost a frame for everyone: only an IDR helps.
+        for subscriber in &mut lock(&inner.state).subscribers {
+            subscriber.queue.clear();
+            subscriber.needs_key_frame = false;
+        }
+        let mut failures = 0;
+        encode_failed(&inner, &mut failures, io::Error::other("test")).unwrap();
+        assert_eq!(inner.ready_state(), Some((true, false)));
 
         let now = Instant::now();
         let ago = |ms| Some(now - Duration::from_millis(ms));
