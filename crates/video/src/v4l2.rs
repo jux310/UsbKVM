@@ -216,25 +216,23 @@ mod sys {
     }
 }
 
-/// Scans Annex B start codes: whether a coded slice (VCL NAL 1-5) and an IDR slice (NAL 5)
-/// are present.
+/// Scans Annex B start codes up to the first coded slice (VCL NAL 1-5): whether there is one
+/// and whether it is an IDR slice (NAL 5, as every slice of that picture then is). It stops
+/// there because `data` is the driver's buffer, whose mapping is not cached.
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 fn h264_scan(data: &[u8]) -> (bool, bool) {
-    let (mut slice, mut idr) = (false, false);
     let mut i = 0;
     while i + 3 < data.len() {
         if data[i] == 0 && data[i + 1] == 0 && data[i + 2] == 1 {
             let kind = data[i + 3] & 0x1f;
-            slice |= (1..=5).contains(&kind);
-            idr |= kind == 5;
-            if slice && idr {
-                break;
+            if (1..=5).contains(&kind) {
+                return (true, kind == 5);
             }
             i += 2;
         }
         i += 1;
     }
-    (slice, idr)
+    (false, false)
 }
 
 #[cfg(target_os = "linux")]
@@ -928,6 +926,10 @@ mod tests {
         assert_eq!(h264_scan(&sps_pps), (false, false));
         assert_eq!(h264_scan(&[0, 0, 1, 0x65, 0x88]), (true, true));
         assert_eq!(h264_scan(&[0, 0, 1, 0x41, 0x9a]), (true, false));
+        // The first slice tells: the rest of the (uncached) buffer is not read.
+        let idr = [&sps_pps[..], &[0, 0, 0, 1, 0x65, 0x88]].concat();
+        assert_eq!(h264_scan(&idr), (true, true));
+        assert_eq!(h264_scan(&[&[0, 0, 1, 0x41, 0x9a], &idr[..]].concat()), (true, false));
     }
 
     #[test]
