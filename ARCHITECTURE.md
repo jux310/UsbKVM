@@ -608,7 +608,7 @@ pub struct EncoderSettings { pub quality: u8, pub subsampling: Subsampling, pub 
 pub enum JpegInput { Yuv, Rgbx }                // JpegInput::parse("yuv"|"rgbx")
 pub enum Subsampling { S444, S422, S420, Gray, S440 } // parse(), name() ("420", "Gray")
 pub struct JpegFrameEncoder;
-pub mod jpeg { Compressor::{new, compress_rgbx, compress_yuv_planes, max_len}, Decompressor::{new, header, decompress_rgbx}, buf_size }
+pub mod jpeg { Compressor::{new, compress_rgbx, compress_yuv_planes}, Decompressor::{new, header, decompress_rgbx}, buf_size }
 pub mod yuv { PlaneSizes, convert, rgb565_row_to_rgbx, rgb565_to_rgbx }
 pub mod v4l2 { V4l2Encoder::{is_available, open, begin_frame, pending_frame, finish_frame, encode}, V4l2Options, DEFAULT_DEVICE } // RGB565 to H.264
 
@@ -631,7 +631,7 @@ pub mod synthetic { SyntheticSource } // FrameSource for tests and tools
 The encode threads ("rect stream", one per settings group; "h264 stream")
 are plain threads; `next()` futures work with any executor. Rect stream: one encode per change and group, one packet
 slot per viewer, skipped tiles re-sent with its next packet, a joining viewer
-gets the full screen. H.264: one encoder, frames on change and once a second
+gets the full screen, images of up to 4096 pixels use quality 95 or more and 4:4:4 (except gray). H.264: one encoder, frames on change and once a second
 while the screen stays still (browsers ask for a keyframe after 3 s without one), IDR on join/request/overflow (queue of 4) at most once per second,
 the next frame requested from the publisher while the VideoCore encodes, the
 encoder closed when the last viewer leaves, viewers ended after 3 failed

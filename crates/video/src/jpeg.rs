@@ -162,11 +162,6 @@ impl Compressor {
         Ok(Compressor { handle, subsampling, quality })
     }
 
-    /// Largest output for a width x height image with this compressor's subsampling.
-    pub fn max_len(&self, width: usize, height: usize) -> usize {
-        buf_size(width, height, self.subsampling)
-    }
-
     /// Compresses RGBX pixels (`pitch` bytes per line) and appends the JPEG to `out`.
     /// Returns its length. `quality` overrides the compressor's.
     pub fn compress_rgbx(&mut self, rgbx: &[u8], width: usize, pitch: usize, height: usize, out: &mut Vec<u8>, quality: Option<i32>) -> io::Result<usize> {
@@ -228,7 +223,7 @@ impl Compressor {
         compress: impl FnOnce(TjHandle, *mut *mut c_uchar, *mut c_ulong) -> c_int,
     ) -> io::Result<usize> {
         // With TJFLAG_NOREALLOC TurboJPEG assumes tjBufSize bytes of room.
-        let room = self.max_len(width, height);
+        let room = buf_size(width, height, self.subsampling);
         out.reserve(room);
         let start = out.len();
         // SAFETY: `room` bytes of spare capacity were reserved above; TurboJPEG writes
