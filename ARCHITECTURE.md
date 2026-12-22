@@ -418,13 +418,13 @@ redraws, unless it was re-plugged less than 5 minutes ago, deciding under the sa
 `/run/usbkvm-replug.lock` as the deploy's restarts; a whole small update stays unseen until
 the host draws there again). Then it freezes the HID controller (the last reports go along), takes the lock the
 control loop holds around each batch of ep0 events and the signal lock (`HANDOVER`), reads
-the FunctionFS state, writes the handover version, the HID reports, the part of a command the
-decoder carries (`Par::carry`) and `Device::save_state` (flag, decompression table, the
+the FunctionFS state, writes the handover version, the HID reports, the keyboard LEDs, whether
+agents are paused (`App::freeze`), the part of a command the decoder carries (`Par::carry`) and `Device::save_state` (flag, decompression table, the
 16 MiB memory, then the RAM and the applied mode) to a memfd, takes `SPAWN_LOCK` for writing
 (no nmcli or iw spawned then inherits the files) and calls `execve` on `/usr/bin/usbkvm` with
 the memfd, ep0 and ep1 inheritable and `USBKVM_RESUME` naming them with the FunctionFS state.
 The new process takes them in `main` before any thread starts, skips the ConfigFS setup, the
-descriptor writes and `--attach`, restores the HID reports and the device, hands the carried
+descriptor writes and `--attach`, restores the input state and the device, hands the carried
 bytes to its decoder before any transfer, queues the reads and only then serves HTTP: the
 function stays bound, so the host sees no re-plug. Signals (SIGTERM, SIGINT, SIGUSR1,
 SIGUSR2) are blocked in every thread and taken by one thread from a signalfd under the signal

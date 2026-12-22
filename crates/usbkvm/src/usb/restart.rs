@@ -1,9 +1,9 @@
 //! Restart in place (`systemctl reload usbkvm`, SIGUSR2): the daemon runs its binary again
 //! (the new build, after a deploy) in the same process with `execve`, and hands it the open
-//! FunctionFS files, the DisplayLink state and the HID reports the host holds. The function
-//! stays bound, so the host never sees the device unplugged: a stop and start of the service
-//! is a re-plug, which makes Windows rearrange its displays and, done in quick succession,
-//! hung its DisplayLink driver.
+//! FunctionFS files, the DisplayLink state, the HID reports the host holds, the keyboard LEDs
+//! it set and whether agents are paused. The function stays bound, so the host never sees the
+//! device unplugged: a stop and start of the service is a re-plug, which makes Windows
+//! rearrange its displays and, done in quick succession, hung its DisplayLink driver.
 //!
 //! Nothing the host sends is lost while it sends: the exec happens with no bulk read queued or
 //! unread. The receive loop, after a transfer that ended on a frame sync (the host pauses
@@ -27,9 +27,9 @@
 //! 3. takes the ep0 lock (no control request half answered) and [`HANDOVER`] (no signal is
 //!    taken from now on: one sent meanwhile stays pending for the next process), checks that
 //!    the daemon is not stopping, and reads the FunctionFS state;
-//! 4. writes [`FORMAT`], the held HID reports, the part of a command the decoder carries
-//!    (the next process decodes it first) and `Device::save_state` (about 16 MiB) to a
-//!    memfd;
+//! 4. writes [`FORMAT`], the held HID reports, the LEDs and the pause, the part of a command
+//!    the decoder carries (the next process decodes it first) and `Device::save_state`
+//!    (about 16 MiB) to a memfd;
 //! 5. takes [`crate::SPAWN_LOCK`] for writing (no child process may inherit the files),
 //!    clears close-on-exec on the memfd, ep0 and ep1 and execs with [`ENV`] naming them.
 //!    The signals stay blocked through it (every thread blocks them, see `crate::signals`).
@@ -52,9 +52,9 @@ use usbg::aio::{BulkReader, DL_QUEUED_READS};
 use usbg::ffs::FfsState;
 
 use super::UsbState;
-use crate::app::Hooks;
+use crate::app::{App, Hooks, KEPT_LEN};
 use crate::backend::StopToken;
-use crate::hid::{HELD_LEN, HidController};
+use crate::hid::HELD_LEN;
 use crate::logger;
 use crate::pipeline::{Decoder, Pipeline};
 
@@ -64,7 +64,7 @@ pub const ENV: &str = "USBKVM_RESUME";
 
 /// Version of the handover ([`ENV`], the memfd layout, `Device::save_state`): a build takes
 /// over only from one of the same version, which `usbkvm --self-test` prints for the deploy.
-pub const FORMAT: u32 = 4;
+pub const FORMAT: u32 = 5;
 
 /// `taken over <pid>` once a restarted process has restored everything, or `skipped: <why>`.
 pub const STATUS: &str = "/run/usbkvm.restart";
@@ -218,10 +218,10 @@ fn parse(value: &str) -> io::Result<Resume> {
 }
 
 impl Resume {
-    /// Reads the HID reports into `hid` and the device state into `pipeline` (before its
+    /// Reads the input state into `app` and the device state into `pipeline` (before its
     /// decoder is created, and before the server takes requests). Returns the part of a
     /// command the previous decoder carried, for the new one before any transfer.
-    pub fn restore(&mut self, pipeline: &Pipeline, hid: &HidController) -> io::Result<Vec<u8>> {
+    pub fn restore(&mut self, pipeline: &Pipeline, app: &App) -> io::Result<Vec<u8>> {
         let invalid = |what: &str| io::Error::new(io::ErrorKind::InvalidData, format!("handover: {what}"));
         let mut input = io::BufReader::with_capacity(1 << 20, &mut self.state);
         let mut format = [0u8; 4];
@@ -231,6 +231,8 @@ impl Resume {
         }
         let mut held = [0u8; HELD_LEN];
         input.read_exact(&mut held)?;
+        let mut kept = [0u8; KEPT_LEN];
+        input.read_exact(&mut kept)?;
         let mut carry_len = [0u8; 4];
         input.read_exact(&mut carry_len)?;
         let carry_len = u32::from_le_bytes(carry_len) as usize;
@@ -244,11 +246,24 @@ impl Resume {
         if input.read(&mut rest)? != 0 {
             return Err(invalid("trailing bytes"));
         }
-        if !hid.thaw(&held) {
+        if !app.hid.thaw(&held) {
             return Err(invalid("a HID batch ran before the reports were restored"));
         }
+        app.thaw(kept);
         Ok(carry)
     }
+}
+
+/// Writes what [`Resume::restore`] reads.
+fn write_handover(state: &File, held: &[u8; HELD_LEN], kept: [u8; KEPT_LEN], carry: &[u8], device: &displaylink::Device) -> io::Result<()> {
+    let mut out = BufWriter::with_capacity(1 << 20, state);
+    out.write_all(&FORMAT.to_le_bytes())?;
+    out.write_all(held)?;
+    out.write_all(&kept)?;
+    out.write_all(&(carry.len() as u32).to_le_bytes())?;
+    out.write_all(carry)?;
+    device.save_state(&mut out)?;
+    out.flush()
 }
 
 /// The receive loop's side.
@@ -419,16 +434,9 @@ impl Restarter {
         }
         // Under the lock, no event can change it any more before the exec.
         let ffs = usb.ffs_state();
+        let (_agents, kept) = hooks.app().freeze();
         let state = memfd()?;
-        {
-            let mut out = BufWriter::with_capacity(1 << 20, &state);
-            out.write_all(&FORMAT.to_le_bytes())?;
-            out.write_all(&held)?;
-            out.write_all(&(carry.len() as u32).to_le_bytes())?;
-            out.write_all(&carry)?;
-            pipeline.shared.lock().save_state(&mut out)?;
-            out.flush()?;
-        }
+        write_handover(&state, &held, kept, &carry, &pipeline.shared.lock())?;
         let _spawning = crate::SPAWN_LOCK.write().unwrap_or_else(|e| e.into_inner());
         // A first transfer still to be checked passes the check on to the next process.
         let exec = Exec::prepare(&state, self.ep0, reader.as_raw_fd(), ffs, self.silent || self.check_first_transfer)?;
@@ -571,4 +579,108 @@ fn set_inherited(fd: RawFd, inherit: bool) -> io::Result<()> {
 
 fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::os::fd::IntoRawFd;
+    use std::sync::Arc;
+
+    use super::*;
+    use crate::fake::{FakeHid, FakeScreen, FakeStats, FakeUsb, FakeVideo};
+
+    /// A daemon as `start` finds it: nothing received, no key held.
+    fn daemon() -> (Arc<Pipeline>, Hooks) {
+        let options = crate::parse_options(&["-l", "127.0.0.1:0", "--decode-workers", "0"]).unwrap();
+        let screen = Arc::new(FakeScreen::new(64, 48));
+        let stats = Arc::new(FakeStats::default());
+        let parts = crate::app::Parts {
+            video: Arc::new(FakeVideo::new(screen.clone(), stats.clone())),
+            hid: Arc::new(FakeHid::with_screen(screen.clone())),
+            usb: Arc::new(FakeUsb::configured()),
+            screen,
+            stats,
+        };
+        (Pipeline::new(&options), Hooks::new(App::new(crate::app::Config::default(), parts), None))
+    }
+
+    fn closed_on_exec(fd: RawFd) -> bool {
+        // SAFETY: fcntl on a descriptor number.
+        unsafe { libc::fcntl(fd, libc::F_GETFD) & libc::FD_CLOEXEC != 0 }
+    }
+
+    /// Hands `state` over as an exec does, with two other files as ep0 and ep1.
+    fn hand_over(state: File) -> Resume {
+        let (ep0, ep1) = (File::open("/dev/null").unwrap(), File::open("/dev/zero").unwrap());
+        let ffs = FfsState { bound: true, enabled: true, suspended: false };
+        let exec = Exec::prepare(&state, ep0.as_raw_fd(), ep1.as_raw_fd(), ffs, true).unwrap();
+        let env = exec._env.last().unwrap().to_str().unwrap().to_owned();
+        // The next process owns the files now, and this one never gets to close them.
+        std::mem::forget(exec);
+        let fds = [state.into_raw_fd(), ep0.into_raw_fd(), ep1.into_raw_fd()];
+        assert!(!fds.iter().any(|fd| closed_on_exec(*fd)));
+        let resume = parse(env.strip_prefix("USBKVM_RESUME=").unwrap()).unwrap();
+        assert!(fds.iter().all(|fd| closed_on_exec(*fd)));
+        assert_eq!((resume.ffs, resume.silent), (ffs, true));
+        resume
+    }
+
+    #[tokio::test]
+    async fn the_next_process_takes_over_the_state() {
+        let (pipeline, hooks) = daemon();
+        // Two pixels written to the screen memory.
+        pipeline.shared.lock().process(&[0xaf, 0x68, 0, 0, 0, 2, 0x12, 0x34, 0x56, 0x78]);
+        assert!(hooks.app().hid.send_keyboard(&[crate::hid::KeyScan::new(0xE1, true)], false).await);
+        hooks.keyboard_leds(2);
+        hooks.app().update_agents_state(|s| s.paused = true);
+        let (_frozen, held) = hooks.app().hid.freeze().unwrap();
+        let (_agents, kept) = hooks.app().freeze();
+        let state = memfd().unwrap();
+        write_handover(&state, &held, kept, &[0xaf, 0x68], &pipeline.shared.lock()).unwrap();
+
+        let (next, next_hooks) = daemon();
+        assert_ne!(next.framebuffer_hash(), pipeline.framebuffer_hash());
+        assert_eq!(hand_over(state).restore(&next, next_hooks.app()).unwrap(), [0xaf, 0x68]);
+        assert_eq!(next.framebuffer_hash(), pipeline.framebuffer_hash());
+        assert_eq!(next_hooks.app().hid.try_held().unwrap().keys, [0xE1]);
+        // The host does not send its LEDs again: it saw no re-plug.
+        assert_eq!(next_hooks.app().leds(), 2);
+        assert!(next_hooks.app().agents_state().paused);
+    }
+
+    #[test]
+    fn another_layout_is_refused() {
+        let (pipeline, hooks) = daemon();
+        let (_frozen, held) = hooks.app().hid.freeze().unwrap();
+        let file = || {
+            let state = memfd().unwrap();
+            write_handover(&state, &held, [0; KEPT_LEN], &[], &pipeline.shared.lock()).unwrap();
+            state
+        };
+        let refused = |state: File| {
+            let (next, next_hooks) = daemon();
+            hand_over(state).restore(&next, next_hooks.app()).unwrap_err().to_string()
+        };
+        let mut other = file();
+        other.rewind().unwrap();
+        other.write_all(&(FORMAT + 1).to_le_bytes()).unwrap();
+        assert_eq!(refused(other), "handover: another format");
+        let mut longer = file();
+        longer.write_all(&[0]).unwrap();
+        assert_eq!(refused(longer), "handover: trailing bytes");
+        let shorter = file();
+        shorter.set_len(shorter.metadata().unwrap().len() - 1).unwrap();
+        refused(shorter);
+    }
+
+    #[test]
+    fn only_a_value_naming_open_files_is_taken() {
+        // Closed by the last case, which takes it before it finds it named twice.
+        let open = File::open("/dev/null").unwrap().into_raw_fd();
+        for bad in ["", "1,2", "a,b,c,1,1,0,0", "0,1,2,1,1,0,0", "-1,-1,-1,1,1,0,0", "1000000,1000001,1000002,1,1,0,0"] {
+            assert!(parse(bad).is_err(), "{bad}");
+        }
+        assert!(parse(&format!("{open},1,1,0,0")).is_err());
+        assert!(parse(&format!("{open},{open},{open},1,1,0,0")).is_err());
+    }
 }

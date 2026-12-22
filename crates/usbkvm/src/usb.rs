@@ -396,7 +396,7 @@ impl Gadget for UsbGadget {
         let mut carry = Vec::new();
         let (ep0, ep1, supported) = match self.resume.take() {
             Some(mut resume) => {
-                carry = resume.restore(&self.pipeline, &hooks.app().hid).context("Cannot take over the DisplayLink state")?;
+                carry = resume.restore(&self.pipeline, hooks.app()).context("Cannot take over the DisplayLink state")?;
                 self.usb.set_ffs_state(resume.ffs);
                 let supported = shared.lock().vendor_descriptor_supported();
                 logger::debug(|| format!("Restarted in place: {:?}, vendor descriptor supported: {supported}", resume.ffs));
