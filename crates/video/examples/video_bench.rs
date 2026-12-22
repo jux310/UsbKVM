@@ -375,7 +375,6 @@ fn publisher(seconds: u64) {
     let h264 = H264Hub::new(store.clone(), H264Options::default());
     let use_h264 = h264.is_available() && std::env::var("NO_H264").is_err();
     let stop = Arc::new(AtomicBool::new(false));
-    video::stats::take();
 
     let decoder = {
         let (source, publisher, stop) = (source.clone(), publisher.clone(), stop.clone());
@@ -461,7 +460,7 @@ fn publisher(seconds: u64) {
     stop.store(true, Ordering::Release);
     let (host_frames, elapsed) = decoder.join().unwrap();
     let (packets, rect_count, bytes, latency) = viewer.join().unwrap();
-    let stats = video::stats::take();
+    let stats = video::stats::totals();
     println!(
         "host: {host_frames} frames in {:.1} s ({:.1} fps, two transfers each, sync on the second)",
         elapsed.as_secs_f64(),

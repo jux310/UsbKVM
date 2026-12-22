@@ -623,7 +623,7 @@ impl H264Subscription { pub fn next(&self) -> impl Future<Output = Option<H264Pa
 // RectPacket / H264Packet: Clone + AsRef<[u8]> + Deref<[u8]> (the exact bytes to write;
 // Bytes::from_owner(packet) for hyper), source_timestamp(); H264Packet: key_frame(), sequence(), access_unit()
 pub mod wire { rect_header, h264_header, parse_rects, parse_h264, h264_nal_types }
-pub mod stats { pub fn take() -> VideoStats; pub fn peek() -> VideoStats } // counters, ns
+pub mod stats { pub fn totals() -> VideoStats } // counters since the start, ns
 pub mod sync { pub fn block_on(..); pub fn block_on_timeout(..) }
 pub mod synthetic { SyntheticSource } // FrameSource for tests and tools
 ```

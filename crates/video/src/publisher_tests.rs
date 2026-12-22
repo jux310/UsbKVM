@@ -236,7 +236,7 @@ fn partial_diff_check_catches_unmarked_writes() {
 #[test]
 fn waits_for_frame_sync() {
     let rig = Arc::new(Rig::new(256, 128, options(true)));
-    let before = stats::peek().sync_publishes;
+    let before = stats::totals().sync_publishes;
     let done = Arc::new(AtomicBool::new(false));
     let checker = {
         let (rig, done) = (rig.clone(), done.clone());
@@ -278,7 +278,7 @@ fn waits_for_frame_sync() {
     // A tiny window remains: a transfer applied but not yet reported when the
     // publisher takes the lock.
     assert!(torn <= 2, "{torn} torn frames of {seen}");
-    assert!(stats::peek().sync_publishes > before);
+    assert!(stats::totals().sync_publishes > before);
 }
 
 // When the host goes quiet in the middle of a frame, the publisher publishes after the

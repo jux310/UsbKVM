@@ -331,7 +331,6 @@ fn encode_loop(inner: &Inner, stop: &AtomicBool) -> io::Result<()> {
         // while the VideoCore encodes this one.
         store.request_update();
         let encode_start = Instant::now();
-        let prepare_time = encode_start - now;
         let packet = match encoder.finish_frame(key_frame_due) {
             Ok((access_unit, key_frame)) => {
                 failures = 0;
@@ -353,7 +352,6 @@ fn encode_loop(inner: &Inner, stop: &AtomicBool) -> io::Result<()> {
         stats::add(Counter::h264_frames, 1);
         stats::add(Counter::h264_key_frames, packet.key_frame() as u64);
         stats::add_duration(Counter::h264_encode_ns, encode_end - encode_start);
-        stats::add_duration(Counter::h264_prepare_ns, prepare_time);
         stats::add(Counter::h264_bytes, (packet.len() - H264_HEADER_SIZE) as u64);
         if let (true, Some(since)) = (changed, pending_since) {
             stats::add_duration(Counter::h264_latency_ns, encode_end - since);

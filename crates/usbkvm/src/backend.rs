@@ -260,13 +260,10 @@ pub struct Statistics {
     pub total_h264_frames: u64,
     pub total_h264_key_frames: u64,
     pub total_h264_encode_time: u64,
-    pub total_h264_prepare_time: u64,
     pub total_h264_bytes: u64,
     pub total_h264_latency: u64,
     pub total_h264_latency_samples: u64,
 }
-
-impl Statistics {}
 
 /// Source of the statistics counters (decoder, publisher, hubs).
 pub trait StatisticsSource: Send + Sync + 'static {
