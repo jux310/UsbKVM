@@ -24,6 +24,8 @@ pub struct Flags {
     logged_out: AtomicBool,
     setup: AtomicBool,
     replug_allowed: AtomicBool,
+    /// The Caps Lock LED of the remote computer (the views show it lit).
+    caps_lock: AtomicBool,
     h264: AtomicBool,
     /// The API closes every connection without an answer.
     down: AtomicBool,
@@ -60,6 +62,7 @@ impl State {
         self.0.agents_paused.store(agents_paused, Ordering::SeqCst);
         self.0.password_set.store(password_set, Ordering::SeqCst);
         self.0.logged_out.store(false, Ordering::SeqCst);
+        self.0.caps_lock.store(true, Ordering::SeqCst);
         self.0.h264.store(false, Ordering::SeqCst);
         self.0.down.store(false, Ordering::SeqCst);
         self.0.first_refresh_fails.store(false, Ordering::SeqCst);
@@ -71,6 +74,10 @@ impl State {
 
     pub fn set_video_fails(&self, fails: bool) {
         self.0.video_fails.store(fails, Ordering::SeqCst);
+    }
+
+    pub fn set_caps_lock(&self, on: bool) {
+        self.0.caps_lock.store(on, Ordering::SeqCst);
     }
 
     pub fn set_h264(&self, on: bool) {
@@ -334,7 +341,10 @@ fn handle(mut stream: TcpStream, dist: &Path, state: &State, jpeg: &[u8]) -> std
             &mut stream,
             json!({"networks": [{"id": "u1", "ssid": "Studio", "connected": true}, {"id": "u2", "ssid": "Workshop Guest", "connected": false}]}),
         ),
-        "/kvm/keyboard/leds" => json(&mut stream, json!({"numLock": true, "capsLock": true, "scrollLock": false, "compose": false, "kana": false})),
+        "/kvm/keyboard/leds" => json(
+            &mut stream,
+            json!({"numLock": true, "capsLock": flags.caps_lock.load(Ordering::SeqCst), "scrollLock": false, "compose": false, "kana": false}),
+        ),
         "/kvm/events" if !query.contains("queueId=") => {
             flags.queues.fetch_add(1, Ordering::SeqCst);
             json(&mut stream, json!({"queueId": "test"}))

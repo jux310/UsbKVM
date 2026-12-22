@@ -28,6 +28,8 @@ struct Case {
     check: Check,
 }
 
+const TEXT_WITH_CAPS_LOCK: &str = "text with Caps Lock on";
+
 const CASES: &[Case] = &[
     Case { name: "typing order", phone: false, platform: "Win32", check: typing_order },
     Case { name: "Cmd and Caps Lock on a Mac", phone: false, platform: "MacIntel", check: mac_keys },
@@ -37,6 +39,7 @@ const CASES: &[Case] = &[
     Case { name: "drag past the image", phone: false, platform: "Win32", check: drag_past_the_image },
     Case { name: "wheel", phone: false, platform: "Win32", check: wheel },
     Case { name: "layout that failed to load", phone: false, platform: "Win32", check: layout_retry },
+    Case { name: TEXT_WITH_CAPS_LOCK, phone: false, platform: "Win32", check: text_with_caps_lock },
     Case { name: "full screen", phone: false, platform: "Win32", check: full_screen },
     Case { name: "phone keyboard", phone: true, platform: "Linux armv8l", check: phone_keyboard },
     Case { name: "three-finger tap", phone: true, platform: "Linux armv8l", check: three_finger_tap },
@@ -48,6 +51,7 @@ pub fn run(browser: &Browser, origin: &str, state: &State) -> Result<usize, Stri
     let mut failures = Vec::new();
     for case in CASES {
         state.set(true, false, false, false, false, false);
+        state.set_caps_lock(case.name == TEXT_WITH_CAPS_LOCK);
         let page = browser.new_page(if case.phone { (390, 844) } else { (1280, 832) }, case.phone, "light")?;
         let viewer = Viewer { page: &page, state };
         if let Err(e) = viewer.open(origin, case).and_then(|()| (case.check)(&viewer)) {
@@ -244,9 +248,24 @@ fn wheel(v: &Viewer) -> Result<(), String> {
     v.expect_mouse(&[notch(3)])
 }
 
+fn send_text(v: &Viewer, text: &str) -> Result<(), String> {
+    let text = json!(text);
+    v.page
+        .evaluate(&format!(
+            "const text = document.getElementById('type-text'); text.value = {text}; text.dispatchEvent(new Event('input')); document.getElementById('type-text-send').click()"
+        ))
+        .map(|_| ())
+}
+
 fn layout_retry(v: &Viewer) -> Result<(), String> {
-    v.page.evaluate("const text = document.getElementById('type-text'); text.value = 'hi'; text.dispatchEvent(new Event('input')); document.getElementById('type-text-send').click()")?;
+    send_text(v, "hi")?;
     v.expect_keys(&[(11, true), (11, false), (12, true), (12, false)])
+}
+
+fn text_with_caps_lock(v: &Viewer) -> Result<(), String> {
+    v.page.wait_for("document.getElementById('caps-lock').classList.contains('locked')", DEADLINE)?;
+    send_text(v, "hI1")?;
+    v.expect_keys(&[(225, true), (11, true), (11, false), (225, false), (12, true), (12, false), (30, true), (30, false)])
 }
 
 fn full_screen(v: &Viewer) -> Result<(), String> {
