@@ -311,6 +311,17 @@ mod tests {
         tokio::time::sleep(Duration::from_secs(1)).await;
         assert!(taken.load(Ordering::Relaxed) < QUEUED, "HTTP/1.1: {taken:?}");
 
+        let (acceptor, connector) = tls_pair("http/1.1");
+        let (client, server) = stalling(32 * 1024);
+        let taken = Arc::new(AtomicUsize::new(0));
+        start(server, Some(acceptor), endless(taken.clone()));
+        let client = connector.connect(ServerName::try_from("pi").unwrap(), client).await.unwrap();
+        let (mut sender, connection) = hyper::client::conn::http1::handshake(TokioIo::new(client)).await.unwrap();
+        tokio::spawn(connection);
+        let _response = sender.send_request(get("/")).await.unwrap();
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        assert!(taken.load(Ordering::Relaxed) < QUEUED, "HTTP/1.1 over TLS: {taken:?}");
+
         let (acceptor, connector) = tls_pair("h2");
         let (client, server) = stalling(32 * 1024);
         let taken = Arc::new(AtomicUsize::new(0));

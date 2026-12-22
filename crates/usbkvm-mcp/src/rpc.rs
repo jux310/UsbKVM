@@ -272,8 +272,13 @@ mod tests {
     #[test]
     fn coordinates_are_of_the_image_the_client_had_when_it_sent_them() {
         let screen = (1920, 1080);
-        let daemon = FakeDaemon::start(move |line, _| {
+        let (end_text, text_ends) = mpsc::channel();
+        let text_ends = Mutex::new(text_ends);
+        let daemon = FakeDaemon::start(move |line, body| {
             if line.starts_with("POST") {
+                if body["actions"][0]["type"] == "text" {
+                    text_ends.lock().unwrap().recv_timeout(DEADLINE).unwrap();
+                }
                 executed()
             } else if line.contains("region=") {
                 Reply::screenshot(screen, [0, 0, 600, 300], (600, 300))
@@ -285,18 +290,22 @@ mod tests {
         client.call(1, "screenshot", json!({}));
         client.answer();
         daemon.next();
-        // Both name points of the screenshot, whichever runs first.
-        client.call(2, "zoom", json!({"x": 0, "y": 0, "width": 400, "height": 200}));
+        // The click waits behind the text, so the zoom sent after it is answered before it runs.
+        client.call(2, "type_text", json!({"text": "a", "screenshot": "none"}));
         client.call(3, "click", json!({"x": 300, "y": 200, "screenshot": "none"}));
-        client.answer();
-        client.answer();
-        let clicked = |seen: Vec<Seen>| seen.into_iter().find(|s| matches!(s, Seen::Request(line, _) if line.starts_with("POST"))).map(typed).unwrap();
-        let click = clicked(vec![daemon.next(), daemon.next()]);
+        client.call(4, "zoom", json!({"x": 0, "y": 0, "width": 400, "height": 200}));
+        assert_eq!(client.answer()["id"], 4);
+        end_text.send(()).unwrap();
+        assert_eq!([2, 3].map(|_| client.answer()["id"].clone()), [2, 3]);
+        // The text and the zoom, in either order.
+        daemon.next();
+        daemon.next();
+        let click = typed(daemon.next());
         assert_eq!((&click["x"], &click["y"]), (&json!(450.0), &json!(300.0)));
         // From now on, the zoom is the default.
-        client.call(4, "click", json!({"x": 300, "y": 200, "screenshot": "none"}));
+        client.call(5, "click", json!({"x": 300, "y": 200, "screenshot": "none"}));
         client.answer();
-        let click = clicked(vec![daemon.next()]);
+        let click = typed(daemon.next());
         assert_eq!((&click["x"], &click["y"]), (&json!(300.0), &json!(200.0)));
     }
 

@@ -554,7 +554,9 @@ mod tests {
             pool: Arc::new(Mutex::new(Vec::new())),
         });
         let viewer = RectSubscription { hub: hub.inner.clone(), group: group.clone(), id: 1 };
-        let mut cx = std::task::Context::from_waker(Waker::noop());
+        let woken = Arc::new(crate::sync::Woken::default());
+        let waker = Waker::from(woken.clone());
+        let mut cx = std::task::Context::from_waker(&waker);
         let mut waiting = std::pin::pin!(viewer.next());
         assert!(waiting.as_mut().poll(&mut cx).is_pending());
 
@@ -563,6 +565,7 @@ mod tests {
         for n in [1, 2] {
             deliver(&group, RectPacket(Arc::new(PacketInner { buffer: vec![n], source_timestamp: None, pool: Weak::new() })), &region, &[1]);
         }
+        assert!(woken.take());
         assert!(matches!(waiting.poll(&mut cx), Poll::Ready(Some(packet)) if packet.bytes() == [1]));
         assert!(std::pin::pin!(viewer.next()).poll(&mut cx).is_pending());
         assert!(!lock(&group.sync).subscribers[0].missed.is_empty());

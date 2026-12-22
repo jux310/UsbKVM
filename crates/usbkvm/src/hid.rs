@@ -1062,16 +1062,22 @@ mod tests {
             released.recv_timeout(Duration::from_secs(10)).is_ok()
         });
         locked.recv().unwrap();
-        age_content(&c, CONTENT_RECHECK);
-        assert!(c.send_absolute_mouse(&[PointerEvent::new(0, 0, Some((800, 450)), 0, 0)], false, false).await.sent());
+        for x in 800..810 {
+            // Again for each, so that the area never gets too old on a busy machine.
+            age_content(&c, CONTENT_RECHECK);
+            assert!(c.send_absolute_mouse(&[PointerEvent::new(0, 0, Some((x, 450)), 0, 0)], false, false).await.sent());
+        }
+        // Each look at the frame holds the area until it ends.
+        assert_eq!(Arc::strong_count(&c.content), 2, "one look at the new frame for all the moves");
         let _ = release.send(());
-        assert!(publisher.join().unwrap(), "the move waited for the frame lock");
+        assert!(publisher.join().unwrap(), "a move waited for the frame lock");
 
         // The bars it found meanwhile are used from then on.
         let deadline = Instant::now() + Duration::from_secs(10);
-        while c.content_area().await.x != 240 {
-            assert!(Instant::now() < deadline, "the new area is never used");
+        while Arc::strong_count(&c.content) > 1 {
+            assert!(Instant::now() < deadline, "the look at the new frame never ends");
             tokio::time::sleep(Duration::from_millis(1)).await;
         }
+        assert_eq!(c.content.last.lock().unwrap().as_ref().unwrap().rect.x, 240);
     }
 }

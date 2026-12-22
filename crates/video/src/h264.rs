@@ -541,18 +541,11 @@ mod tests {
 
     #[test]
     fn next_waits_takes_in_order_and_ends() {
-        struct Woken(AtomicBool);
-        impl std::task::Wake for Woken {
-            fn wake(self: Arc<Self>) {
-                self.0.store(true, Ordering::Release);
-            }
-        }
-
         let options = H264Options { device: "/nonexistent/video11".into(), ..H264Options::default() };
         let hub = H264Hub::new(FrameStore::new(64 * 64, 64, 64), options);
         lock(&hub.inner.state).subscribers.push(Subscriber { id: 1, queue: VecDeque::new(), waker: None, needs_key_frame: true });
         let viewer = H264Subscription { hub: hub.inner.clone(), id: 1 };
-        let woken = Arc::new(Woken(AtomicBool::new(false)));
+        let woken = Arc::new(crate::sync::Woken::default());
         let waker = Waker::from(woken.clone());
         let mut cx = std::task::Context::from_waker(&waker);
         let mut poll = || std::pin::pin!(viewer.next()).poll(&mut cx).map(|packet| packet.map(|p| p.sequence()));
@@ -561,7 +554,7 @@ mod tests {
         for n in 1..=3 {
             hub.inner.deliver(H264Packet::new(&[0, 0, 0, 1], n == 1, None, n));
         }
-        assert!(woken.0.swap(false, Ordering::AcqRel));
+        assert!(woken.take());
         for n in 1..=3 {
             assert_eq!(poll(), Poll::Ready(Some(n)));
         }
@@ -569,7 +562,7 @@ mod tests {
 
         // The encoder fails: here it does not even open.
         run(hub.inner.clone(), Arc::new(AtomicBool::new(false)), None);
-        assert!(woken.0.load(Ordering::Acquire));
+        assert!(woken.take());
         assert_eq!(poll(), Poll::Ready(None));
     }
 }
