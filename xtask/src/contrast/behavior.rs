@@ -55,14 +55,16 @@ fn wait(what: &str, done: impl Fn() -> bool) -> Result<(), String> {
 }
 
 /// Waits for the page to show the [`H264_PEER`]'s stream. A failure says how far WebRTC got,
-/// which depends on the machine: its network and Chrome's encoder.
+/// which depends on the machine: its network and Chrome's encoder. The first stream of a new
+/// Chrome starts slowly, on a busy machine after more than the 10 s that the page gives it, so
+/// there is time for further tries.
 fn live_h264(page: &Page) -> Result<(), String> {
     const PEER: &str = "(async () => { const pc = window.h264Peer; if (!pc) return 'no peer'; \
         const stats = [...(await pc.getStats()).values()], sent = stats.find(s => s.type === 'outbound-rtp') ?? {}; \
         return [document.body.dataset.videoState, videoCodecStatus.textContent, pc.connectionState, `ICE ${pc.iceConnectionState}`, \
             `${sent.framesEncoded} frames encoded`, `${sent.framesSent} sent`, \
             ...(pc.localDescription?.sdp.match(/^a=candidate.*$/gm) ?? [])].join(', '); })()";
-    page.wait_for(LIVE_H264, SOON).map_err(|e| format!("{e} ({})", page.evaluate(PEER).map_or_else(|e| e, |peer| peer.to_string())))
+    page.wait_for(LIVE_H264, 4 * SOON).map_err(|e| format!("{e} ({})", page.evaluate(PEER).map_or_else(|e| e, |peer| peer.to_string())))
 }
 
 /// Makes the page's timeouts of the given lengths (ms) take another time.
@@ -84,10 +86,11 @@ fn outage_keeps_h264(page: &Page, url: &str, state: &State) -> Result<(), String
     change_timeouts(page, &[(1000, 50), (2000, 50), (4000, 50), (8000, 50)])?;
     page.navigate(url)?;
     live_h264(page)?;
+    let before = state.requests("/kvm/screen.webrtc");
     state.set_down(true);
     state.end_streams();
-    // The first stream, and four tries that get no answer.
-    wait("tries of H.264 during the outage", || state.requests("/kvm/screen.webrtc") >= 5)?;
+    // Tries that get no answer, one more than Auto takes to give up H.264 for a real failure.
+    wait("tries of H.264 during the outage", || state.requests("/kvm/screen.webrtc") >= before + 4)?;
     state.set_down(false);
     live_h264(page)
 }
