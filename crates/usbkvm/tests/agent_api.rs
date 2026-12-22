@@ -101,7 +101,7 @@ async fn wait() {
     let seq = s.screen_seq();
     let (status, _, body) = s.get("/api/agent/v1/wait?timeout_ms=100&settle_ms=0").await;
     assert_eq!(status, StatusCode::OK);
-    assert_eq!(text(&body), format!(r#"{{"seq":{seq},"changed":false,"timed_out":true,"changed_rects":[]}}"#));
+    assert_eq!(text(&body), format!(r#"{{"seq":{seq},"changed":false,"timed_out":true,"changed_rects":[],"screen":[64,48],"display_enabled":true}}"#));
 
     // A change after `since`, then quiet for settle_ms.
     let (_, _, body) = s.get(&format!("/api/agent/v1/wait?since={}&settle_ms=50&timeout_ms=2000", seq - 1)).await;
@@ -131,6 +131,20 @@ async fn wait() {
         let (status, _, body) = s.get(&format!("/api/agent/v1/wait?{query}")).await;
         assert_eq!((status, json(&body)), (StatusCode::BAD_REQUEST, serde_json::json!({ "error": error })), "{query}");
     }
+
+    // A frame ahead of the current count is from before a daemon restart: said at once,
+    // instead of "unchanged" after the whole timeout.
+    let since = s.screen_seq() + 500;
+    let (status, _, body) = s.get(&format!("/api/agent/v1/wait?since={since}&timeout_ms=30000")).await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert_eq!(json(&body), serde_json::json!({"error": format!("frame {since} is from before the UsbKVM daemon restarted; take a new screenshot")}));
+
+    // The screen as it is after the wait, and whether the host uses it.
+    s.usb.set_display_enabled(false);
+    s.screen.resize(32, 24);
+    let (_, _, body) = s.get("/api/agent/v1/wait?timeout_ms=0").await;
+    let v = json(&body);
+    assert_eq!((&v["screen"], &v["display_enabled"]), (&serde_json::json!([32, 24]), &Value::Bool(false)));
 }
 
 async fn actions(s: &TestServer, body: &str) -> (StatusCode, Value) {
@@ -264,6 +278,45 @@ async fn actions_run_with_screenshot_after() {
 }
 
 #[tokio::test]
+async fn actions_tell_when_the_host_does_not_use_the_display() {
+    let s = TestServer::start(&["-l", "127.0.0.1:0"]).await;
+    for enabled in [true, false] {
+        s.usb.set_display_enabled(enabled);
+        let (status, v) = actions(&s, r#"{"actions":[{"type":"key","keys":"a","hold_ms":0}]}"#).await;
+        assert_eq!((status, &v["display_enabled"]), (StatusCode::OK, &Value::Bool(enabled)), "{v}");
+    }
+}
+
+#[tokio::test]
+async fn a_queued_batch_is_planned_when_its_turn_comes() {
+    let s = TestServer::start(&["-l", "127.0.0.1:0"]).await;
+    let addr = s.addr();
+    // What another batch does while it runs.
+    let running = s.app.agent_lock.clone().lock_owned().await;
+    let holders = std::sync::Arc::strong_count(&s.app.agent_lock);
+    let queue = |body: &'static str| {
+        tokio::spawn(async move { send(addr, Method::POST, "/api/agent/v1/actions", &[("content-type", "application/json")], Some(body.as_bytes())).await })
+    };
+    let text = queue(r#"{"actions":[{"type":"text","text":"a"}]}"#);
+    let click = queue(r#"{"actions":[{"type":"click","x":60,"y":40}]}"#);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while std::sync::Arc::strong_count(&s.app.agent_lock) < holders + 2 {
+        assert!(std::time::Instant::now() < deadline, "the batches never queued");
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    }
+    // Meanwhile Caps Lock goes on and the host changes to a smaller mode.
+    s.hooks.keyboard_leds(0b010);
+    s.screen.resize(32, 24);
+    drop(running);
+
+    assert_eq!(text.await.unwrap().0, StatusCode::OK);
+    assert_eq!(s.hid.take(HidFunction::Keyboard)[1], vec![0x02, 0, 0x04, 0, 0, 0, 0, 0], "a, with Caps Lock undone");
+    let (status, _, body) = click.await.unwrap();
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(json(&body), serde_json::json!({"error": "point (60, 40) is outside the 32x24 screen at scale 1", "action_index": 0}));
+}
+
+#[tokio::test]
 async fn actions_wait_for_a_late_change() {
     // Without require_change the screenshot waits up to change_timeout_ms for the host to
     // start painting, instead of returning the screen from before the input after settle_ms.
@@ -312,6 +365,23 @@ async fn actions_crop_to_changes_and_watch_region() {
     // The crop covers the watched change, padded by 32 pixels; the other one does not widen it.
     assert_eq!(v["screenshot"]["region"], serde_json::json!([68, 68, 84, 74]), "{v}");
     assert_eq!(v["changed_rects"], serde_json::json!([[100, 100, 20, 10], [600, 0, 8, 8]]));
+}
+
+#[tokio::test]
+async fn actions_that_switch_to_a_smaller_mode_return_the_new_screen() {
+    let s = TestServer::start_with_screen(&["-l", "127.0.0.1:0"], 640, 480).await;
+    let (app, screen) = (s.app.clone(), s.screen.clone());
+    let host = tokio::spawn(async move {
+        while !app.agents_state().active {
+            tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+        }
+        screen.resize(320, 240);
+    });
+    // The change is the whole new screen: its padding must not reach past it.
+    let (status, v) = actions(&s, r#"{"actions":[],"screenshot_after":{"settle_ms":0,"timeout_ms":10000,"require_change":true,"crop_to_changes":true}}"#).await;
+    host.await.unwrap();
+    assert_eq!(status, StatusCode::OK, "{v}");
+    assert_eq!((&v["screenshot"]["region"], &v["screenshot"]["screen"]), (&serde_json::json!([0, 0, 320, 240]), &serde_json::json!([320, 240])));
 }
 
 #[tokio::test]

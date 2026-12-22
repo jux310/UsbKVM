@@ -4,6 +4,8 @@
 use std::io::Write as _;
 use std::time::{Duration, Instant};
 
+use video::yuv::rgb565_row_to_rgbx;
+
 use crate::app::App;
 use crate::backend::{Rect, Screen};
 
@@ -96,12 +98,12 @@ pub async fn capture(app: &App, options: &ScreenshotOptions) -> Result<Screensho
             Some(max_width) if max_width < region.width => {
                 let width = max_width;
                 let height = 1.max(((region.height as f64 * width as f64) / region.width as f64).round_ties_even() as i32);
-                let pixels = downscale_rows(rw, rh, width as usize, height as usize, |y, line| rgb565_to_rgbx(&raw[y * rw..(y + 1) * rw], line));
+                let pixels = downscale_rows(rw, rh, width as usize, height as usize, |y, line| rgb565_row_to_rgbx(&raw[y * rw..(y + 1) * rw], line));
                 (width, height, pixels)
             }
             _ => {
                 let mut pixels = vec![0u8; rw * rh * 4];
-                rgb565_to_rgbx(&raw, &mut pixels);
+                rgb565_row_to_rgbx(&raw, &mut pixels);
                 (region.width, region.height, pixels)
             }
         };
@@ -124,14 +126,6 @@ pub fn copy_region_565(screen: &[u16], screen_width: usize, r: AgentRect) -> Vec
         out.extend_from_slice(&screen[start..start + r.width as usize]);
     }
     out
-}
-
-/// RGB565 (little-endian) to RGBX; `out` holds 4 bytes per pixel.
-pub fn rgb565_to_rgbx(pixels: &[u16], out: &mut [u8]) {
-    for (&p, o) in pixels.iter().zip(out.as_chunks_mut::<4>().0) {
-        let v = ((p as u32) << 19 | ((p as u32) << 5) & (0b1111_1100 << 8) | (p as u32) >> 8) & 0b1111_1000_1111_1100_1111_1000;
-        o.copy_from_slice(&v.to_le_bytes());
-    }
 }
 
 const WEIGHT_BITS: u32 = 12;
@@ -261,19 +255,9 @@ fn write_chunk(out: &mut Vec<u8>, kind: &[u8; 4], data: &[u8]) {
     let start = out.len();
     out.extend_from_slice(kind);
     out.extend_from_slice(data);
-    let crc = crc32(&out[start..]);
-    out.extend_from_slice(&crc.to_be_bytes());
-}
-
-fn crc32(data: &[u8]) -> u32 {
-    let mut crc = 0xFFFF_FFFFu32;
-    for &b in data {
-        crc ^= b as u32;
-        for _ in 0..8 {
-            crc = if crc & 1 != 0 { 0xEDB8_8320 ^ (crc >> 1) } else { crc >> 1 };
-        }
-    }
-    !crc
+    let mut crc = flate2::Crc::new();
+    crc.update(&out[start..]);
+    out.extend_from_slice(&crc.sum().to_be_bytes());
 }
 
 /// Waits until the screen changed after `since` and then stayed unchanged for `settle_ms`;
@@ -330,12 +314,9 @@ mod tests {
     use super::*;
 
     #[test]
-    fn rgbx_conversion() {
+    fn region_copy() {
         let raw = copy_region_565(&[0, 0xF800, 0x07E0, 0x001F, 0, 0, 0, 0], 4, AgentRect { x: 1, y: 0, width: 3, height: 1 });
         assert_eq!(raw, vec![0xF800, 0x07E0, 0x001F]);
-        let mut px = vec![0u8; 12];
-        rgb565_to_rgbx(&raw, &mut px);
-        assert_eq!(px, vec![248, 0, 0, 0, 0, 252, 0, 0, 0, 0, 248, 0]);
     }
 
     #[test]
@@ -364,7 +345,6 @@ mod tests {
         let png = encode_png(&[255, 0, 0, 0, 0, 255, 0, 0], 2, 1);
         assert_eq!(&png[..8], &[0x89, b'P', b'N', b'G', 13, 10, 26, 10]);
         assert_eq!(&png[12..16], b"IHDR");
-        assert_eq!(crc32(b"IEND"), 0xAE42_6082);
         assert!(png.ends_with(&[0, 0, 0, 0, b'I', b'E', b'N', b'D', 0xAE, 0x42, 0x60, 0x82]));
     }
 }

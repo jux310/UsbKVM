@@ -1,6 +1,7 @@
 //! The UsbKVM HTTP(S) API: the agent API (`/api/agent/v1`) and the web UI's Wi-Fi
 //! settings (`/kvm/wifi`); requests, retries and errors as tool messages.
 
+use std::sync::{Mutex, MutexGuard};
 use std::time::Duration;
 
 use base64::Engine;
@@ -9,6 +10,7 @@ use serde_json::Value;
 pub const AGENT: &str = "/api/agent/v1";
 /// A full-resolution PNG screenshot stays well under this.
 const MAX_BODY: u64 = 64 * 1024 * 1024;
+const INPUT_MAYBE_SENT: &str = "the input may have reached the computer. Take a screenshot before retrying.";
 
 pub struct Settings {
     pub url: String,
@@ -21,6 +23,9 @@ pub struct Settings {
 pub struct Client {
     pub settings: Settings,
     agent: ureq::Agent,
+    /// The input batches have connections of their own, which [`Client::stop_input`] closes;
+    /// `None` after that, until the next [`Client::start_input`].
+    input: Mutex<Option<ureq::Agent>>,
     authorization: Option<String>,
 }
 
@@ -42,17 +47,9 @@ impl Response {
 
 impl Client {
     pub fn new(settings: Settings) -> Self {
-        let tls = ureq::tls::TlsConfig::builder().disable_verification(settings.insecure).build();
-        let agent = ureq::Agent::config_builder()
-            // Connecting fails fast; a response can take long (waits, settles, action batches).
-            .timeout_connect(Some(Duration::from_secs(5)))
-            .timeout_global(Some(Duration::from_secs(120)))
-            .http_status_as_error(false)
-            .tls_config(tls)
-            .build()
-            .into();
+        let agent = new_agent(settings.insecure);
         let authorization = settings.password.as_ref().map(|p| format!("Basic {}", base64::engine::general_purpose::STANDARD.encode(format!("agent:{p}"))));
-        Client { settings, agent, authorization }
+        Client { settings, agent, input: Mutex::default(), authorization }
     }
 
     fn url(&self, path: &str) -> String {
@@ -79,10 +76,37 @@ impl Client {
         Err(format!("cannot reach UsbKVM at {} (nothing was sent): {last}", self.settings.url))
     }
 
+    fn input_agent(&self) -> MutexGuard<'_, Option<ureq::Agent>> {
+        self.input.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Allows one more [`post_input`](Self::post_input) after a stop.
+    pub fn start_input(&self) {
+        self.input_agent().get_or_insert_with(|| new_agent(self.settings.insecure));
+    }
+
+    /// Ends the input batch that is running, or that was about to be sent: UsbKVM stops a
+    /// batch and releases its keys when the client's connection closes.
+    pub fn stop_input(&self) {
+        if let Some(agent) = self.input_agent().take() {
+            agent.shutdown();
+        }
+    }
+
+    /// Runs an input batch.
+    pub fn post_input(&self, body: &Value) -> Result<Response, String> {
+        let agent = self.input_agent().clone().ok_or("the call was cancelled; nothing was sent")?;
+        self.post_with(&agent, &format!("{AGENT}/actions"), body, INPUT_MAYBE_SENT)
+    }
+
     /// POST of a JSON body, never repeated: it may have taken effect. `if_sent` tells the
     /// agent what to check when the request failed after it was sent.
     pub fn post(&self, path: &str, body: &Value, if_sent: &str) -> Result<Response, String> {
-        let mut request = self.agent.post(self.url(path));
+        self.post_with(&self.agent, path, body, if_sent)
+    }
+
+    fn post_with(&self, agent: &ureq::Agent, path: &str, body: &Value, if_sent: &str) -> Result<Response, String> {
+        let mut request = agent.post(self.url(path));
         if let Some(auth) = &self.authorization {
             request = request.header("Authorization", auth);
         }
@@ -117,6 +141,18 @@ impl Client {
         };
         Err(format!("UsbKVM returned HTTP {status}: {detail}"))
     }
+}
+
+fn new_agent(insecure: bool) -> ureq::Agent {
+    let tls = ureq::tls::TlsConfig::builder().disable_verification(insecure).build();
+    ureq::Agent::config_builder()
+        // Connecting fails fast; a response can take long (waits, settles, action batches).
+        .timeout_connect(Some(Duration::from_secs(5)))
+        .timeout_global(Some(Duration::from_secs(120)))
+        .http_status_as_error(false)
+        .tls_config(tls)
+        .build()
+        .into()
 }
 
 /// Whether the request failed before anything reached the device.
