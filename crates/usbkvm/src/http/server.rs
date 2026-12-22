@@ -3,7 +3,8 @@
 //! 32 concurrent HTTP/2 streams per connection (a browser shares one among its tabs). A
 //! connection is closed when its peer stops answering (TCP keepalive and HTTP/2 pings) or
 //! takes over 30 s for a request's head or its body, so none holds its place for ever.
-//! Listen backlog 16, TCP_NODELAY, IPv6 wildcard listeners also take IPv4.
+//! Little is queued for a slow client, so the screen streams can skip frames for it. Listen
+//! backlog 16, TCP_NODELAY, IPv6 wildcard listeners also take IPv4.
 
 use std::collections::HashMap;
 use std::net::{IpAddr, SocketAddr};
@@ -36,6 +37,10 @@ pub(super) const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 /// dropped.
 #[cfg(target_os = "linux")]
 const PEER_TIMEOUT: Duration = Duration::from_secs(60);
+/// Unsent bytes that hyper and the kernel each queue per connection (HTTP/2: per stream).
+/// The screen streams skip frames for a slow viewer only while the frames already taken for
+/// it are not waiting here, and the defaults (400 KB and megabytes) hold several.
+const SEND_BUFFER: usize = 64 * 1024;
 
 pub struct BoundListener {
     pub listener: TcpListener,
@@ -153,6 +158,7 @@ fn configure(stream: &TcpStream) {
     {
         // For the probes above and for data on its way, which would be sent again for 15 minutes.
         let _ = socket.set_tcp_user_timeout(Some(PEER_TIMEOUT));
+        let _ = socket.set_tcp_notsent_lowat(SEND_BUFFER as u32);
     }
 }
 
@@ -168,17 +174,19 @@ where
         return hyper::server::conn::http1::Builder::new()
             .timer(TokioTimer::new())
             .header_read_timeout(REQUEST_TIMEOUT)
+            .max_buf_size(SEND_BUFFER)
             .serve_connection(TokioIo::new(stream), service)
             .await
             .map_err(Into::into);
     };
     let tls_stream = tokio::time::timeout(Duration::from_secs(10), acceptor.accept(stream)).await.context("TLS handshake")?.context("TLS handshake")?;
     let mut builder = hyper_util::server::conn::auto::Builder::new(TokioExecutor::new());
-    builder.http1().timer(TokioTimer::new()).header_read_timeout(REQUEST_TIMEOUT);
+    builder.http1().timer(TokioTimer::new()).header_read_timeout(REQUEST_TIMEOUT).max_buf_size(SEND_BUFFER);
     builder
         .http2()
         .timer(TokioTimer::new())
         .max_concurrent_streams(MAX_HTTP2_STREAMS)
+        .max_send_buf_size(SEND_BUFFER)
         .keep_alive_interval(Duration::from_secs(30))
         .keep_alive_timeout(Duration::from_secs(20));
     builder.serve_connection(TokioIo::new(tls_stream), service).await.map_err(|e| anyhow!(e))
@@ -186,7 +194,11 @@ where
 
 #[cfg(test)]
 mod tests {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
     use axum::body::Body;
+    use bytes::Bytes;
+    use futures_util::StreamExt;
     use rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName, pem::PemObject};
     use tokio::io::{AsyncReadExt, AsyncWriteExt, DuplexStream, duplex};
     use tokio::time::Instant;
@@ -214,6 +226,31 @@ mod tests {
     fn start(stream: DuplexStream, acceptor: Option<TlsAcceptor>, router: Router) {
         let info = ConnInfo { tls: acceptor.is_some(), remote: None, local: None };
         tokio::spawn(serve_connection(stream, acceptor, router, info));
+    }
+
+    /// A response body without end; `taken` counts the bytes the server took from it.
+    fn endless(taken: Arc<AtomicUsize>) -> Router {
+        const CHUNK: &[u8] = &[0; 64 * 1024];
+        Router::new().fallback(move || async move {
+            Body::from_stream(futures_util::stream::repeat(CHUNK).map(move |chunk| {
+                taken.fetch_add(chunk.len(), Ordering::Relaxed);
+                Ok::<_, std::io::Error>(Bytes::from_static(chunk))
+            }))
+        })
+    }
+
+    /// The two ends of a connection whose client stops taking data after `limit` bytes.
+    fn stalling(limit: u64) -> (DuplexStream, DuplexStream) {
+        let (client, near) = duplex(16 * 1024);
+        let (far, server) = duplex(16 * 1024);
+        tokio::spawn(async move {
+            let (mut from_client, mut to_client) = tokio::io::split(near);
+            let (from_server, mut to_server) = tokio::io::split(far);
+            let mut from_server = from_server.take(limit);
+            let _ = tokio::join!(tokio::io::copy(&mut from_client, &mut to_server), tokio::io::copy(&mut from_server, &mut to_client));
+            std::future::pending::<()>().await;
+        });
+        (client, server)
     }
 
     fn get(uri: &str) -> http::Request<Body> {
@@ -260,6 +297,38 @@ mod tests {
         assert!(answer.starts_with("HTTP/1.1 408 "), "{answer}");
     }
 
+    /// The screen streams skip frames for a slow viewer, which works only while the frames
+    /// taken for it do not pile up on their way out.
+    #[tokio::test(start_paused = true)]
+    async fn little_is_queued_for_a_client_that_stops_reading() {
+        const QUEUED: usize = 256 * 1024;
+        let (client, server) = stalling(32 * 1024);
+        let taken = Arc::new(AtomicUsize::new(0));
+        start(server, None, endless(taken.clone()));
+        let (mut sender, connection) = hyper::client::conn::http1::handshake(TokioIo::new(client)).await.unwrap();
+        tokio::spawn(connection);
+        let _response = sender.send_request(get("/")).await.unwrap();
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        assert!(taken.load(Ordering::Relaxed) < QUEUED, "HTTP/1.1: {taken:?}");
+
+        let (acceptor, connector) = tls_pair("h2");
+        let (client, server) = stalling(32 * 1024);
+        let taken = Arc::new(AtomicUsize::new(0));
+        start(server, Some(acceptor), endless(taken.clone()));
+        let client = connector.connect(ServerName::try_from("pi").unwrap(), client).await.unwrap();
+        // Windows like a browser's, which hold back nothing.
+        let (mut sender, connection) = hyper::client::conn::http2::Builder::new(TokioExecutor::new())
+            .initial_stream_window_size(6 << 20)
+            .initial_connection_window_size(15 << 20)
+            .handshake(TokioIo::new(client))
+            .await
+            .unwrap();
+        tokio::spawn(connection);
+        let _response = sender.send_request(get("https://pi/")).await.unwrap();
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        assert!(taken.load(Ordering::Relaxed) < QUEUED, "HTTP/2: {taken:?}");
+    }
+
     #[tokio::test]
     async fn accepted_sockets_notice_a_vanished_peer() {
         let listener = listen("127.0.0.1:0".parse().unwrap()).unwrap();
@@ -272,6 +341,7 @@ mod tests {
         #[cfg(target_os = "linux")]
         {
             assert_eq!(socket.tcp_user_timeout().unwrap(), Some(PEER_TIMEOUT));
+            assert_eq!(socket.tcp_notsent_lowat().unwrap(), SEND_BUFFER as u32);
         }
     }
 }
