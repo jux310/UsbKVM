@@ -1001,6 +1001,10 @@
 				background-color: var(--color-page);
 			}
 
+			body[data-locked] > .setup-screen {
+				display: none;
+			}
+
 			.setup-card {
 				display: flex;
 				flex-direction: column;
@@ -1292,12 +1296,13 @@
 			@media (max-width: 600px) {
 				.settings-body { grid-template-columns: minmax(0, 1fr); grid-template-rows: auto minmax(0, 1fr); }
 				.settings-nav {
-					flex-direction: row;
-					overflow-x: auto;
+					/* Every section in sight: a row that scrolls hides the last ones. */
+					display: grid;
+					grid-template-columns: repeat(auto-fit, minmax(72px, 1fr));
 					border-right: 0;
 					border-bottom: 1px solid var(--color-border-subtle);
 				}
-				.settings-nav > .btn { height: 44px; }
+				.settings-nav > .btn { flex-direction: column; justify-content: center; gap: 4px; height: 48px; padding: 0; }
 				.settings-header .btn-icon { width: 44px; height: 44px; }
 				.settings-content { --control-height: 44px; padding: var(--space-3); }
 				.settings-section :is(input[type="text"], input[type="password"], select),
@@ -2368,6 +2373,7 @@
 								<input id="jpeg-quality-range" type="range" min="1" max="100" step="1" value="80" aria-label="JPEG quality" />
 								<input id="jpeg-quality" class="number-input" type="number" autocomplete="off" min="1" max="100" step="1" value="80" />
 								<span class="number-suffix" aria-hidden="true">%</span>
+							</div>
 						</div>
 					</section>
 					<section id="settings-network" class="settings-section hidden">
