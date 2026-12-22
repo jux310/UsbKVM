@@ -543,7 +543,7 @@ impl HidController {
         PointerResult::Sent
     }
 
-    /// Absolute mouse reports: positions are screen pixels, scaled to 0..32767 across the
+    /// Absolute mouse reports: positions are screen pixels, scaled to 0..=32767 across the
     /// desktop's area of the screen ([`HidController::content_area`]: the whole screen unless
     /// the host pads a duplicated desktop of another shape with black bars). With `switch`, switches to the absolute mouse function if needed
     /// and allowed.
@@ -601,13 +601,14 @@ fn offset(position: i16, start: u32) -> i16 {
     (position as i64 - start as i64).clamp(i16::MIN as i64, i16::MAX as i64) as i16
 }
 
-/// `position / max * 32767`, truncated toward zero and clamped to 0..=32767; 0 while the
-/// screen size is unknown (`max` 0).
+/// The middle of pixel `position` of `max` in the mouse's range 0..=32767, clamped to it; 0
+/// while the screen size is unknown (`max` 0). Hosts truncate when they map it back to pixels,
+/// so a pixel's edge would land on the pixel before it.
 pub fn scale_coordinate(position: i16, max: u32) -> i16 {
     if max == 0 {
         return 0;
     }
-    let scaled = (position as f64 / max as f64 * i16::MAX as f64) as i64; // truncates toward zero
+    let scaled = (2 * position as i64 + 1) * i16::MAX as i64 / (2 * max as i64);
     scaled.clamp(0, i16::MAX as i64) as i16
 }
 
@@ -799,7 +800,7 @@ mod tests {
         assert!(c.send_absolute_mouse(&events, false, false).await.sent());
         assert_eq!(
             hid.take(HidFunction::AbsoluteMouse),
-            vec![vec![1, 0, 0xFF, 0x3F, 0xFF, 0x3F], vec![1, 1, 0xFF, 0x3F, 0xFF, 0x3F], vec![2, 0xFF], vec![1, 0, 0xFF, 0x7F, 0, 0],]
+            vec![vec![1, 0, 0x0F, 0x40, 0x20, 0x40], vec![1, 1, 0x0F, 0x40, 0x20, 0x40], vec![2, 0xFF], vec![1, 0, 0xFF, 0x7F, 0, 0],]
         );
     }
 
@@ -817,7 +818,7 @@ mod tests {
         let xs: Vec<i16> = hid.take(HidFunction::AbsoluteMouse).iter().map(|r| i16::from_le_bytes([r[2], r[3]])).collect();
         // The left edge of the desktop, its centre, its right edge, then a point in each bar
         // (clamped to the nearest edge).
-        assert_eq!(xs, vec![0, 16383, 32767, 0, 32767]);
+        assert_eq!(xs, vec![13, 16397, 32767, 0, 32767]);
 
         // Without bars the whole screen counts again, once the frame changed and the found
         // area is old enough.
@@ -887,10 +888,24 @@ mod tests {
 
     #[test]
     fn coordinate_scaling() {
-        assert_eq!(scale_coordinate(0, 1920), 0);
-        assert_eq!(scale_coordinate(1919, 1920), 32749);
+        assert_eq!(scale_coordinate(0, 1920), 8);
+        assert_eq!(scale_coordinate(1919, 1920), 32758);
         assert_eq!(scale_coordinate(1920, 1920), 32767);
+        assert_eq!(scale_coordinate(i16::MAX, 1), 32767);
         assert_eq!(scale_coordinate(-1, 1920), 0);
         assert_eq!(scale_coordinate(100, 0), 0);
+    }
+
+    #[test]
+    fn every_pixel_gets_its_own_position() {
+        for size in [600u32, 768, 900, 1024, 1080, 1280, 1600, 1920] {
+            for pixel in 0..size {
+                let sent = scale_coordinate(pixel as i16, size) as u64;
+                // The two ways hosts map it back: over 32768 steps, or through the 65536 of
+                // Windows' normalized coordinates.
+                assert_eq!(sent * size as u64 / 32768, pixel as u64, "{size}");
+                assert_eq!(sent * 65535 / 32767 * size as u64 / 65536, pixel as u64, "{size}");
+            }
+        }
     }
 }

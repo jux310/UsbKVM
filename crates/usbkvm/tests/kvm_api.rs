@@ -185,7 +185,7 @@ async fn pointer_events() {
 
     let (status, _, _) = s.post_json("/kvm/pointer", r#"{"type":"AbsoluteMouse","events":[{"x":32,"y":24,"left":true},{"left":false,"wheel":-2}]}"#).await;
     assert_eq!(status, StatusCode::NO_CONTENT);
-    assert_eq!(s.hid.take(HidFunction::AbsoluteMouse), vec![vec![1, 1, 0xFF, 0x3F, 0xFF, 0x3F], vec![1, 0, 0xFF, 0x3F, 0xFF, 0x3F], vec![2, 0xFE]]);
+    assert_eq!(s.hid.take(HidFunction::AbsoluteMouse), vec![vec![1, 1, 0xFF, 0x40, 0x54, 0x41], vec![1, 0, 0xFF, 0x40, 0x54, 0x41], vec![2, 0xFE]]);
 
     // Switching to the relative mouse re-plugs the device: refused while the host uses the display.
     let (status, _, body) = s.post_json("/kvm/pointer", r#"{"type":"BootMouse","events":[{"x":-3,"y":2,"right":true}]}"#).await;
