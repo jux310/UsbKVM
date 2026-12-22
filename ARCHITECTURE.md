@@ -200,17 +200,16 @@ pub fn only_frame_sync(transfer: &[u8]) -> bool;
 pub mod replay { pub fn transfers(recording: &[u8]) -> impl Iterator<Item = Recorded<'_>>; pub fn record(..); }
 
 // Decoding under the lock shared with the publisher.
-pub struct SharedDevice; // new(Device) -> Arc<Self>, lock() -> MutexGuard<Device>, condvar(), into_inner()
+pub struct SharedDevice; // new(Device) -> Arc<Self>, lock() -> MutexGuard<Device>, into_inner()
 pub trait Observer: Send + Sync {
     // Decoder thread, lock held, right after register 0xff was set non-zero.
-    // May wait on shared.condvar() with the guard (releases the lock) to read
-    // the frame exactly at the sync.
-    fn frame_sync<'a>(&self, shared: &'a SharedDevice, device: MutexGuard<'a, Device>) -> MutexGuard<'a, Device>;
+    // Decoding waits until it returns: the frame is exactly the one at the sync.
+    fn frame_sync(&self, device: &mut Device);
     // After each transfer, without the lock.
     fn transfer_processed(&self, info: TransferInfo); // ends_with_sync, only_sync, bytes, ahead, apply_ns, decode_ns
 }
-pub struct SequentialDecoder; // new(shared, observer); submit(&[u8]); carried(); overflows
-pub struct ParallelDecoder;   // new(shared, workers, observer); submit(&mut self, &[u8]); flush(); stats() -> ParallelStats { ahead, sequential }
+pub struct SequentialDecoder; // new(shared, observer); submit(&[u8]); carried(); discard_carry(); overflows
+pub struct ParallelDecoder;   // new(shared, workers, observer); submit(&mut self, &[u8]); flush(); discard_carry(); stats() -> ParallelStats { ahead, sequential }
 ```
 
 Notes:
@@ -221,11 +220,16 @@ Notes:
   other command through `Device::process`. A worker stops decoding a transfer ahead once
   its Comp16 pixels would pass 4 MiB (a 1920x1080 frame fits); that
   transfer is applied whole on the commit thread.
+  The buffers of applied transfers (the copy, the pixels, the op list) are used
+  again for the next ones, at most 8 MiB of them, and freed after 2 s without a
+  large transfer.
 - The only `unsafe` is the call into `dldecode::comp16` (bounds asserted).
 - Carry, the same in both decoders (`dldecode::par::MAX_CARRY`): bytes left
   by a transfer, also a whole transfer holding only the start of a command,
   are put in front of the next one; more than 64 KiB is dropped (counted in
-  `SequentialDecoder::overflows`).
+  `SequentialDecoder::overflows`). When a read fails because the host disabled
+  the function, the receive loop drops them (`discard_carry`): the host starts
+  over with a new command.
 - `dldecode::Tables::build` panics on a table outside 16..=4096 nodes or with
   a jump past it (`Device` validates LoadDecompTable before building), so
   `comp16`'s unchecked row reads stay inside the tables.
@@ -506,7 +510,7 @@ call `publisher.on_frame_sync(&mut view)` on that thread with the lock held;
 after releasing it call `publisher.on_transfer_processed(ends_with_frame_sync,
 only_frame_sync)`. At a sync the publisher reads the device through the
 `&mut` it is lent while the decoder blocks in `on_frame_sync`, so the lock is
-never released mid-transfer (no condvar wait needed in the observer).
+never released mid-transfer.
 
 Wiring with `displaylink` in the `usbkvm` crate (local types for the orphan
 rule; `Device` and `FrameSource` are both foreign there):
@@ -535,9 +539,8 @@ impl SourceLock for DlLock {
     fn with_source(&self, f: &mut dyn FnMut(&mut dyn FrameSource)) { f(&mut View(&mut self.0.lock())) }
 }
 // displaylink::Observer for the publisher:
-fn frame_sync<'a>(&self, _: &'a SharedDevice, mut device: MutexGuard<'a, Device>) -> MutexGuard<'a, Device> {
-    self.publisher.on_frame_sync(&mut View(&mut device));
-    device
+fn frame_sync(&self, device: &mut Device) {
+    self.publisher.on_frame_sync(&mut View(device));
 }
 fn transfer_processed(&self, info: TransferInfo) {
     self.publisher.on_transfer_processed(info.ends_with_sync, info.only_sync);
@@ -592,8 +595,10 @@ from `written()`, with a full compare on `Written::All`, when more than half
 of the plane was written, with `always_full_diff`, and after a resize.
 `flush` also waits for a publish already running, so a screenshot shows the
 newest change.
-The decoder reports both flags with `displaylink::ends_with_frame_sync` and
-`only_frame_sync`.
+The decoder sets both flags once a transfer is applied, with
+`displaylink::ends_with_frame_sync` on what was applied and `only_frame_sync` on
+the whole stream (with any bytes carried into it); a sync that applies another
+mode is not sync-only.
 
 ### Encoders, streams and wire formats
 

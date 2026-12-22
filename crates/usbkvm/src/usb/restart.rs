@@ -51,7 +51,7 @@ use std::time::{Duration, Instant};
 use usbg::aio::{BulkReader, DL_QUEUED_READS};
 use usbg::ffs::FfsState;
 
-use super::UsbState;
+use super::{UsbState, host_gone};
 use crate::app::Hooks;
 use crate::backend::StopToken;
 use crate::hid::{HELD_LEN, HidController};
@@ -459,12 +459,16 @@ impl Restarter {
             if since.elapsed() >= WAIT {
                 return false;
             }
-            // A failed read (the host disabled the function) is not queued again at this
-            // target.
-            if let Ok(Some(transfer)) = reader.next(Some(Duration::from_millis(100))) {
-                let data = transfer.data().to_vec();
-                self.take(&data, decoder, pipeline, hooks, usb);
-                last_transfer = Instant::now();
+            match reader.next(Some(Duration::from_millis(100))) {
+                Ok(Some(transfer)) => {
+                    let data = transfer.data().to_vec();
+                    self.take(&data, decoder, pipeline, hooks, usb);
+                    last_transfer = Instant::now();
+                }
+                // Not queued again at this target. Like the receive loop, hands nothing of
+                // the old session to the next one.
+                Err(e) if host_gone(&e) => decoder.discard_carry(),
+                _ => {}
             }
             if last_transfer.elapsed() >= SILENCE && self.ended_with_sync {
                 decoder.flush();

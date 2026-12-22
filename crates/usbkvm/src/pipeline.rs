@@ -6,7 +6,7 @@
 //! adapter wiring).
 
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use bytes::Bytes;
@@ -105,9 +105,8 @@ struct PublishObserver {
 }
 
 impl Observer for PublishObserver {
-    fn frame_sync<'a>(&self, _shared: &'a SharedDevice, mut device: MutexGuard<'a, Device>) -> MutexGuard<'a, Device> {
-        self.publisher.on_frame_sync(&mut View(&mut device));
-        device
+    fn frame_sync(&self, device: &mut Device) {
+        self.publisher.on_frame_sync(&mut View(device));
     }
 
     fn transfer_processed(&self, info: TransferInfo) {
@@ -189,6 +188,15 @@ impl Decoder {
         }
     }
 
+    /// Drops the unfinished command waiting for the next transfer, once every submitted
+    /// transfer has been applied: the host went away and will not send the rest.
+    pub fn discard_carry(&mut self) {
+        match self {
+            Decoder::Sequential(d) => d.discard_carry(),
+            Decoder::Parallel(d) => d.discard_carry(),
+        }
+    }
+
     /// The unfinished command waiting for the next transfer (after [`Self::flush`]).
     pub fn carry(&self) -> Vec<u8> {
         match self {
@@ -246,13 +254,13 @@ impl Pipeline {
         })
     }
 
-    /// A decoder feeding this pipeline: parallel with `--decode-workers` > 0.
     /// Publishes the framebuffer as if the host had just synced (after a restart in place).
     pub fn publish_now(&self) {
         self.publisher.on_frame_sync(&mut View(&mut self.shared.lock()));
         self.publisher.on_transfer_processed(true, false);
     }
 
+    /// A decoder feeding this pipeline: parallel with `--decode-workers` > 0.
     pub fn decoder(&self) -> Decoder {
         if self.workers > 0 {
             println!("Decoding DisplayLink transfers on {} worker thread(s)", self.workers);

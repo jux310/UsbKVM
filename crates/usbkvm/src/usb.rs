@@ -80,10 +80,15 @@ fn errno(e: &io::Error) -> i32 {
     e.raw_os_error().unwrap_or(0)
 }
 
-/// ESHUTDOWN (host gone, function disabled) and EAGAIN (a read queued just as the host
-/// disabled it, on the non-blocking ep1) are expected and only logged with debug logging on.
+/// ESHUTDOWN (host gone, function disabled) or EAGAIN (a read queued just as the host
+/// disabled it, on the non-blocking ep1).
+fn host_gone(e: &io::Error) -> bool {
+    matches!(errno(e), ESHUTDOWN | libc::EAGAIN)
+}
+
+/// The host going away is expected and only logged with debug logging on.
 fn ignored(e: &io::Error) -> bool {
-    !logger::debug_enabled() && matches!(errno(e), ESHUTDOWN | libc::EAGAIN)
+    !logger::debug_enabled() && host_gone(e)
 }
 
 fn udc_state(udc: &str) -> io::Result<UdcState> {
@@ -550,6 +555,11 @@ fn receive_loop(
             // function, ENOMEM when the kernel lacks a 2 MiB buffer, EINTR).
             if !ignored(&e) {
                 read_errors.report(|n| format!("USB read failed ({n} so far), resubmitting: {e}"));
+            }
+            if host_gone(&e) {
+                // Nothing more comes of a command the host left unfinished: the next bytes
+                // are the first of a new session.
+                decoder.discard_carry();
             }
             if errno(&e) != ESHUTDOWN {
                 // A read that keeps failing would otherwise spin a core.
