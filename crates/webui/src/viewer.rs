@@ -1166,6 +1166,8 @@ fn init() {
                 Ok(result) => {
                     if await_if_promise(result).await.is_err() {
                         notice::show("The browser refused to change full screen mode.");
+                    } else if document().fullscreen_element().is_some() {
+                        lock_keyboard().await;
                     }
                 }
                 Err(_) => notice::show("Full screen is unavailable in this browser."),
@@ -1272,6 +1274,17 @@ fn init() {
             }
         });
     });
+}
+
+/// In full screen, keys the browser or the system would take (Esc, Ctrl+W, Alt+Tab, Win) go to
+/// the page where the browser offers it (Chromium), until full screen ends.
+async fn lock_keyboard() {
+    let keyboard = Reflect::get(&window().navigator(), &"keyboard".into()).unwrap_or(JsValue::UNDEFINED);
+    if let Ok(locked) = call_method(&keyboard, "lock", &[])
+        && let Err(e) = await_if_promise(locked).await
+    {
+        console_warn(&format!("The browser keeps its keyboard shortcuts: {}", error_message(&e)));
+    }
 }
 
 fn link_css_class(name: &'static str, input: &HtmlInputElement, target: &HtmlElement, inverse: bool) {

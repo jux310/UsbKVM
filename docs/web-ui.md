@@ -2,7 +2,7 @@
 
 Open `https://DEVICE_IP/` or `https://usbkvm.local/` (it redirects to `/kvm/viewer.html`). The unit serves HTTPS with a self-signed certificate, so each browser warns once; plain HTTP redirects to it. The clipboard button needs HTTPS. The server answers only to its IP addresses, `localhost`, its host name and `<host name>.local` (`usbkvm.local`), so that no web page can reach it through a DNS name of its own (DNS rebinding); other names get `421` (on the setup network, the setup page instead), and `--allow-host NAME` adds one. No other site can show the page in a frame.
 
-A single toolbar holds Paste text, the virtual keyboard, AI agents, Connection stats, Settings, Full screen and More options. On phones it shows icons and the keys panel starts docked at the bottom. More options > Hide toolbar gives its space back to the remote screen. The tab at the top brings it back. Video fills the available space at its original aspect ratio when Fit to window is enabled.
+A single toolbar holds Paste text, the virtual keyboard, AI agents, Connection stats, Settings, Full screen and More options. In full screen, Chrome and Edge also send Esc, Ctrl+W, Alt+Tab and the Windows key to the remote computer; hold Esc to leave. On phones it shows icons and the keys panel starts docked at the bottom. More options > Hide toolbar gives its space back to the remote screen. The tab at the top brings it back. Video fills the available space at its original aspect ratio when Fit to window is enabled.
 
 Settings opens a side panel with a section list, or a full-width panel on a phone. General follows the browser's color scheme by default and can also pin the viewer to Light or Dark. Viewer preferences are saved in the browser.
 
