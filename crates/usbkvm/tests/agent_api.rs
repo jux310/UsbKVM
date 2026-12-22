@@ -589,3 +589,26 @@ async fn a_client_that_leaves_mid_batch_leaves_nothing_held() {
     let (status, _) = actions(&s, r#"{"actions":[{"type":"key","keys":"a"}]}"#).await;
     assert_eq!(status, StatusCode::OK);
 }
+
+#[tokio::test]
+async fn a_client_that_leaves_during_a_report_leaves_nothing_held() {
+    let s = TestServer::start(&["-l", "127.0.0.1:0"]).await;
+    let addr = s.addr();
+    let (waits, go) = s.hid.hold_next_write();
+    let batch = tokio::spawn(async move {
+        let body = br#"{"actions":[{"type":"text","text":"a"}]}"#;
+        send(addr, Method::POST, "/api/agent/v1/actions", &[("content-type", "application/json")], Some(body)).await
+    });
+    waits.await.unwrap();
+    batch.abort();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+    while s.app.agents_state().active {
+        assert!(std::time::Instant::now() < deadline, "the batch goes on without its client");
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    }
+    // Only now does the host take the key press: the release must come after it.
+    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    drop(go);
+    let _ended = tokio::time::timeout(std::time::Duration::from_secs(20), s.app.agent_lock.lock()).await.expect("the release never ends");
+    assert_eq!(s.hid.take(HidFunction::Keyboard), vec![vec![0, 0, 4, 0, 0, 0, 0, 0], vec![0; 8]]);
+}

@@ -6,7 +6,7 @@
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use tokio::sync::Mutex;
+use tokio::sync::{Mutex, OwnedMutexGuard};
 
 use crate::backend::{HidDevice, HidFunction, HidWriter, Rect, Screen, Usb};
 use crate::logger;
@@ -164,11 +164,22 @@ pub struct HidState {
     absolute: AbsoluteMouseReport,
 }
 
+impl HidState {
+    /// A key or a button is held.
+    pub fn holds_input(&self) -> bool {
+        self.keyboard != KeyboardReport::default() || self.absolute.buttons | self.boot_mouse.buttons != 0
+    }
+}
+
+/// The report state, locked for a batch.
+type StateGuard = OwnedMutexGuard<HidState>;
+
 /// Serializes keyboard and mouse batches (`_hidLock`) and keeps the report state.
 pub struct HidController {
     device: Arc<dyn HidDevice>,
     usb: Arc<dyn Usb>,
-    state: Mutex<HidState>,
+    /// Also locked while a report is written ([`write`]).
+    state: Arc<Mutex<HidState>>,
     /// `--allow-replug`: an explicit mouse type change may switch the mouse function.
     allow_replug: bool,
     /// A report did not get through because the host suspended USB, reset the bus or is gone:
@@ -278,11 +289,22 @@ fn from_hid_buttons(b: u8) -> u8 {
     (if b & 1 != 0 { buttons::LEFT } else { 0 }) | (if b & 4 != 0 { buttons::MIDDLE } else { 0 }) | (if b & 2 != 0 { buttons::RIGHT } else { 0 })
 }
 
-async fn write(writer: Box<dyn HidWriter>, report: Vec<u8>) -> (Box<dyn HidWriter>, std::io::Result<()>) {
+/// Writes a report and, once the device took it, updates the state with `sent`. The write goes
+/// on when its batch is dropped (an agent that leaves), so its thread holds the state until it
+/// ends, at most the second a report may take: the release that follows must not overtake it,
+/// or what it pressed stays held, and has to know what it pressed.
+async fn write(
+    mut state: StateGuard,
+    mut writer: Box<dyn HidWriter>,
+    report: Vec<u8>,
+    sent: impl FnOnce(&mut HidState) + Send + 'static,
+) -> (StateGuard, Box<dyn HidWriter>, std::io::Result<()>) {
     blocking(move || {
-        let mut writer = writer;
         let result = writer.write_report(&report);
-        (writer, result)
+        if result.is_ok() {
+            sent(&mut state);
+        }
+        (state, writer, result)
     })
     .await
 }
@@ -323,67 +345,67 @@ impl HidController {
     /// under the same lock.
     pub async fn release_if_stale(&self) {
         if self.stale.load(std::sync::atomic::Ordering::SeqCst) {
-            let mut state = self.state.lock().await;
-            self.release_stale(&mut state).await;
+            let state = self.lock().await;
+            self.release_stale(state).await;
         }
     }
 
+    async fn lock(&self) -> StateGuard {
+        self.state.clone().lock_owned().await
+    }
+
     /// The release of [`release_if_stale`](Self::release_if_stale), under the state lock.
-    /// False while the host still takes no reports (it stays stale): the batch fails
+    /// `None` while the host still takes no reports (it stays stale): the batch fails
     /// without waiting for its own reports to time out too. Any other error is logged and
     /// that part counts as released, so it cannot block all input.
-    async fn release_stale(&self, state: &mut HidState) -> bool {
+    async fn release_stale(&self, mut state: StateGuard) -> Option<StateGuard> {
         if !self.stale.load(std::sync::atomic::Ordering::SeqCst) {
-            return true;
+            return Some(state);
         }
-        let what = "Cannot release the input held before the host stopped taking reports";
         if state.keyboard != KeyboardReport::default() {
-            let result = match open(&self.device, HidFunction::Keyboard, false).await {
-                Ok(Some(w)) => write(w, vec![0; 8]).await.1,
-                Ok(None) => Ok(()),
-                Err(e) => Err(e),
-            };
-            if let Err(e) = result {
-                let timed_out = e.kind() == std::io::ErrorKind::TimedOut;
-                log_batch_error(what, &BatchError::Io(e));
-                if timed_out {
-                    return false;
-                }
-            }
+            state = self.write_release(state, HidFunction::Keyboard, vec![0; 8]).await?;
             state.keyboard = KeyboardReport::default();
         }
-        // An absolute report always has a position: the release is at the last one sent.
-        let (function, report) = if state.absolute.buttons != 0 {
-            let report = state.absolute.remove_all_buttons();
-            (HidFunction::AbsoluteMouse, report.bytes().to_vec())
-        } else {
-            (HidFunction::BootMouse, vec![0; 4])
-        };
         if state.absolute.buttons | state.boot_mouse.buttons != 0 {
-            let result = match open(&self.device, function, false).await {
-                Ok(Some(w)) => write(w, report).await.1,
-                Ok(None) => Ok(()),
-                Err(e) => Err(e),
+            // An absolute report always has a position: the release is at the last one sent.
+            let (function, report) = if state.absolute.buttons != 0 {
+                (HidFunction::AbsoluteMouse, state.absolute.remove_all_buttons().bytes().to_vec())
+            } else {
+                (HidFunction::BootMouse, vec![0; 4])
             };
-            if let Err(e) = result {
-                let timed_out = e.kind() == std::io::ErrorKind::TimedOut;
-                log_batch_error(what, &BatchError::Io(e));
-                if timed_out {
-                    return false;
-                }
-            }
+            state = self.write_release(state, function, report).await?;
             state.absolute.buttons = 0;
             state.boot_mouse.buttons = 0;
         }
         self.stale.store(false, std::sync::atomic::Ordering::SeqCst);
-        true
+        Some(state)
+    }
+
+    /// One report of [`release_stale`](Self::release_stale); `None` when it timed out.
+    async fn write_release(&self, state: StateGuard, function: HidFunction, report: Vec<u8>) -> Option<StateGuard> {
+        let (state, result) = match open(&self.device, function, false).await {
+            Ok(Some(writer)) => {
+                let (state, _, result) = write(state, writer, report, |_| {}).await;
+                (state, result)
+            }
+            Ok(None) => (state, Ok(())),
+            Err(e) => (state, Err(e)),
+        };
+        if let Err(e) = result {
+            let timed_out = e.kind() == std::io::ErrorKind::TimedOut;
+            log_batch_error("Cannot release the input held before the host stopped taking reports", &BatchError::Io(e));
+            if timed_out {
+                return None;
+            }
+        }
+        Some(state)
     }
 
     pub fn new(device: Arc<dyn HidDevice>, usb: Arc<dyn Usb>, screen: Arc<dyn Screen>, allow_replug: bool) -> Self {
         Self {
             device,
             usb,
-            state: Mutex::new(HidState::default()),
+            state: Arc::default(),
             stale: std::sync::atomic::AtomicBool::new(false),
             allow_replug,
             content: Arc::new(Content { screen, last: std::sync::Mutex::new(None) }),
@@ -428,7 +450,8 @@ impl HidController {
 
     /// For a restart in place: the reports the host last got (it keeps holding what they
     /// press) and the batch lock, which stops any further report until the process is
-    /// replaced. `None` while a batch runs (try again later). Call it off the async runtime.
+    /// replaced. `None` while a batch runs or its last report is written (try again later).
+    /// Call it off the async runtime.
     pub fn freeze(&self) -> Option<(tokio::sync::MutexGuard<'_, HidState>, [u8; HELD_LEN])> {
         let state = self.state.try_lock().ok()?;
         let mut held = [0u8; HELD_LEN];
@@ -476,10 +499,7 @@ impl HidController {
     /// Boot keyboard reports: true when sent, or when there is no keyboard node and the
     /// display function is not enabled either (nothing to send to).
     pub async fn send_keyboard(&self, scans: &[KeyScan], reset: bool) -> bool {
-        let mut state = self.state.lock().await;
-        if !self.release_stale(&mut state).await {
-            return false;
-        }
+        let Some(state) = self.release_stale(self.lock().await).await else { return false };
         let writer = match open(&self.device, HidFunction::Keyboard, false).await {
             Ok(Some(w)) => w,
             Ok(None) => {
@@ -493,37 +513,40 @@ impl HidController {
             }
         };
 
-        match Self::keyboard_batch(writer, &mut state.keyboard, scans, reset).await {
-            Ok(()) => true,
-            Err(e) => {
-                self.failed("Error in HID keyboard gadget", &e);
-                false
-            }
-        }
+        self.keyboard_batch(state, writer, scans, reset).await
     }
 
-    /// Updates `last` after every report written, so a batch that fails midway leaves the
+    /// Updates the state after every report written, so a batch that fails midway leaves the
     /// state the host has. A reset always writes its report, in case the host has keys the
-    /// state does not know about (a batch dropped while a write was in flight).
-    async fn keyboard_batch(mut writer: Box<dyn HidWriter>, last: &mut KeyboardReport, scans: &[KeyScan], mut reset: bool) -> Result<(), BatchError> {
+    /// state does not know about (a release that failed counts as done).
+    async fn keyboard_batch(&self, mut state: StateGuard, mut writer: Box<dyn HidWriter>, scans: &[KeyScan], mut reset: bool) -> bool {
         for scan in scans {
             delay(scan.delay).await;
-            let base = if reset { KeyboardReport::default() } else { *last };
+            let last = state.keyboard;
+            let base = if reset { KeyboardReport::default() } else { last };
             let force = std::mem::take(&mut reset);
             let report = match scan.modifier() {
                 Some(m) if scan.down => base.add_modifiers(m),
                 Some(m) => base.remove_modifiers(m),
-                None if scan.down => base.add_key(scan.usage).map_err(|_| BatchError::NoKeySlot)?,
+                None if scan.down => match base.add_key(scan.usage) {
+                    Ok(report) => report,
+                    Err(()) => {
+                        self.failed("Error in HID keyboard gadget", &BatchError::NoKeySlot);
+                        return false;
+                    }
+                },
                 None => base.remove_key(scan.usage),
             };
-            if force || report != *last {
-                let (w, result) = write(writer, report.0.to_vec()).await;
-                writer = w;
-                result?;
-                *last = report;
+            if force || report != last {
+                let result;
+                (state, writer, result) = write(state, writer, report.0.to_vec(), move |state| state.keyboard = report).await;
+                if let Err(e) = result {
+                    self.failed("Error in HID keyboard gadget", &BatchError::Io(e));
+                    return false;
+                }
             }
         }
-        Ok(())
+        true
     }
 
     /// Opens a mouse function for one batch: `Err` is the result to return. Only an explicit
@@ -547,10 +570,7 @@ impl HidController {
     /// Boot mouse reports. With `switch`, switches to the boot mouse function if needed and
     /// allowed (see [`open_mouse`](Self::open_mouse)).
     pub async fn send_boot_mouse(&self, events: &[PointerEvent], reset: bool, switch: bool) -> PointerResult {
-        let mut state = self.state.lock().await;
-        if !self.release_stale(&mut state).await {
-            return PointerResult::Failed;
-        }
+        let Some(mut state) = self.release_stale(self.lock().await).await else { return PointerResult::Failed };
         let mut writer = match self.open_mouse(HidFunction::BootMouse, switch).await {
             Ok(w) => w,
             Err(result) => return result,
@@ -570,13 +590,12 @@ impl HidController {
                 y: clamp(event.position.map(|p| p.1)),
                 wheel: event.wheel,
             };
-            let (w, result) = write(writer, report.bytes().to_vec()).await;
-            writer = w;
+            let result;
+            (state, writer, result) = write(state, writer, report.bytes().to_vec(), move |state| state.boot_mouse = report).await;
             if let Err(e) = result {
                 self.failed("Error in HID mouse gadget", &BatchError::Io(e));
                 return PointerResult::Failed;
             }
-            state.boot_mouse = report;
         }
         PointerResult::Sent
     }
@@ -586,10 +605,7 @@ impl HidController {
     /// the host pads a duplicated desktop of another shape with black bars). With `switch`, switches to the absolute mouse function if needed
     /// and allowed.
     pub async fn send_absolute_mouse(&self, events: &[PointerEvent], reset: bool, switch: bool) -> PointerResult {
-        let mut state = self.state.lock().await;
-        if !self.release_stale(&mut state).await {
-            return PointerResult::Failed;
-        }
+        let Some(mut state) = self.release_stale(self.lock().await).await else { return PointerResult::Failed };
         let mut writer = match self.open_mouse(HidFunction::AbsoluteMouse, switch).await {
             Ok(w) => w,
             Err(result) => return result,
@@ -609,18 +625,17 @@ impl HidController {
             let report = AbsoluteMouseReport { id: ABSOLUTE_REPORT_ID, buttons: (base.buttons | to_hid_buttons(event.down)) & !to_hid_buttons(event.up), x, y };
 
             if force || report != last {
-                let (w, result) = write(writer, report.bytes().to_vec()).await;
-                writer = w;
+                let result;
+                (state, writer, result) = write(state, writer, report.bytes().to_vec(), move |state| state.absolute = report).await;
                 if let Err(e) = result {
                     self.failed("Error in HID mouse gadget", &BatchError::Io(e));
                     return PointerResult::Failed;
                 }
-                state.absolute = report;
             }
 
             if event.wheel != 0 {
-                let (w, result) = write(writer, vec![WHEEL_REPORT_ID, event.wheel as u8]).await;
-                writer = w;
+                let result;
+                (state, writer, result) = write(state, writer, vec![WHEEL_REPORT_ID, event.wheel as u8], |_| {}).await;
                 if let Err(e) = result {
                     self.failed("Error in HID mouse gadget", &BatchError::Io(e));
                     return PointerResult::Failed;
@@ -814,6 +829,60 @@ mod tests {
         }
     }
 
+    /// Starts a batch and drops it while its first report waits for the host, as when its
+    /// client leaves. The host takes the report once the sender returned is dropped.
+    async fn drop_mid_write<T: Send + 'static>(hid: &FakeHid, batch: impl Future<Output = T> + Send + 'static) -> tokio::sync::oneshot::Sender<()> {
+        let (waits, go) = hid.hold_next_write();
+        let batch = tokio::spawn(batch);
+        waits.await.unwrap();
+        batch.abort();
+        assert!(batch.await.is_err_and(|e| e.is_cancelled()));
+        go
+    }
+
+    #[tokio::test]
+    async fn a_release_follows_the_last_report_of_a_dropped_batch() {
+        let (c, hid) = controller();
+        let c = Arc::new(c);
+        let keyboard = |scan: KeyScan, reset: bool| {
+            let c = c.clone();
+            async move { c.send_keyboard(&[scan], reset).await }
+        };
+        let mouse = |event: PointerEvent, reset: bool| {
+            let c = c.clone();
+            async move { c.send_absolute_mouse(&[event], reset, false).await.sent() }
+        };
+        let release_keys = || keyboard(KeyScan::new(0xE1, false), true);
+
+        let go = drop_mid_write(&hid, keyboard(KeyScan::new(4, true), false)).await;
+        assert!(c.freeze().is_none(), "a report is on its way");
+        let release = tokio::spawn(release_keys());
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        drop(go);
+        assert!(release.await.unwrap());
+        assert_eq!(hid.take(HidFunction::Keyboard), vec![vec![0, 0, 4, 0, 0, 0, 0, 0], vec![0; 8]]);
+
+        // The button goes up where that report took the pointer.
+        let go = drop_mid_write(&hid, mouse(PointerEvent::new(buttons::LEFT, 0, Some((500, 250)), 0, 0), false)).await;
+        let release = tokio::spawn(mouse(PointerEvent::new(0, buttons::ALL, None, 0, 0), true));
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        drop(go);
+        assert!(release.await.unwrap());
+        assert_eq!(hid.take(HidFunction::AbsoluteMouse), vec![vec![1, 1, 0x0F, 0x40, 0x20, 0x40], vec![1, 0, 0x0F, 0x40, 0x20, 0x40]]);
+
+        // A key-up that never gets through, nor does the release after it: the key is still
+        // released when the host is back.
+        assert!(keyboard(KeyScan::new(4, true), false).await);
+        hid.set_time_out_writes(true);
+        drop(drop_mid_write(&hid, keyboard(KeyScan::new(4, false), false)).await);
+        assert!(!release_keys().await);
+        hid.set_time_out_writes(false);
+        hid.take(HidFunction::Keyboard);
+        c.release_if_stale().await;
+        assert_eq!(hid.take(HidFunction::Keyboard), vec![vec![0; 8]]);
+        assert!(c.held().await.is_empty());
+    }
+
     #[tokio::test]
     async fn seventh_key_fails() {
         let (c, hid) = controller();
@@ -831,7 +900,7 @@ mod tests {
 
     #[tokio::test]
     async fn reset_always_writes() {
-        // The state says nothing is held, but the host may have a key from a dropped batch.
+        // The state says nothing is held, but the host may have a key whose release failed.
         let (c, hid) = controller();
         assert!(c.send_keyboard(&[KeyScan::new(0xE1, false)], true).await);
         assert_eq!(hid.take(HidFunction::Keyboard), vec![vec![0; 8]]);

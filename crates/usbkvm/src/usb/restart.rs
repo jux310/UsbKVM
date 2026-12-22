@@ -23,7 +23,8 @@
 //!    re-plugs the USB device so the host redraws everything (what every restart did
 //!    before), unless the device was re-plugged less than 5 minutes ago. A whole small
 //!    update cannot be noticed: its area stays as it was until the host draws there again;
-//! 2. freezes the HID controller (no report until the exec; none may be half sent);
+//! 2. freezes the HID controller (no report until the exec; none may be half sent, and an
+//!    agent must have released what it holds);
 //! 3. takes the ep0 lock (no control request half answered) and [`HANDOVER`] (no signal is
 //!    taken from now on: one sent meanwhile stays pending for the next process), checks that
 //!    the daemon is not stopping, and reads the FunctionFS state;
@@ -426,10 +427,16 @@ impl Restarter {
         }
         decoder.flush();
         let carry = decoder.carry();
-        let Some((_frozen, held)) = hooks.app().hid.freeze() else {
+        let Some((frozen, held)) = hooks.app().hid.freeze() else {
             self.waiting_for = "a keyboard or mouse batch to end";
             return Ok(());
         };
+        // Between the steps of an agent's batch, or before the release after one whose client
+        // left: the next process would not know that the agent has to release it.
+        if frozen.holds_input() && hooks.app().agent_lock.try_lock().is_err() {
+            self.waiting_for = "an agent to release the keys and buttons it holds";
+            return Ok(());
+        }
         let _replugging = lock(&REPLUG);
         if REPLUG_PENDING.load(Ordering::SeqCst) {
             self.waiting_for = "a re-plug of the USB device to end";
@@ -738,6 +745,23 @@ mod tests {
         r.reader.submit().unwrap();
         assert_eq!(r.waits_for(), None);
         r.enable(true);
+        assert_eq!(r.waits_for(), None);
+    }
+
+    #[tokio::test]
+    async fn an_agent_releases_what_it_holds_before_a_restart() {
+        use crate::hid::KeyScan;
+        let mut r = Receiver::new();
+        let app = r.hooks.app().clone();
+        let batch = app.agent_lock.lock().await;
+        assert_eq!(r.waits_for(), None);
+        assert!(app.hid.send_keyboard(&[KeyScan::new(0xE1, true)], false).await);
+        assert!(r.waits_for().is_some_and(|w| w.contains("an agent")));
+        assert!(app.hid.send_keyboard(&[KeyScan::new(0xE1, false)], false).await);
+        assert_eq!(r.waits_for(), None);
+        drop(batch);
+        // A key held from the web UI goes along: its page releases it.
+        assert!(app.hid.send_keyboard(&[KeyScan::new(0xE1, true)], false).await);
         assert_eq!(r.waits_for(), None);
     }
 

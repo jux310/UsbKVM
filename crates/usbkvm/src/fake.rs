@@ -13,7 +13,7 @@ use std::time::Instant;
 
 use bytes::{BufMut, Bytes, BytesMut};
 use futures_util::stream;
-use tokio::sync::watch;
+use tokio::sync::{oneshot, watch};
 
 use crate::backend::*;
 use crate::settings::EncoderSettings;
@@ -327,6 +327,7 @@ pub struct FakeHid {
     shut_down: AtomicBool,
     /// The functions whose device node was found before (`UsbHid` keeps their paths).
     known: Mutex<Vec<HidFunction>>,
+    held_write: HeldWrite,
     /// Mouse function switches (each one a re-plug on a real gadget).
     switches: std::sync::atomic::AtomicU32,
 }
@@ -348,6 +349,7 @@ impl FakeHid {
             time_out_writes: AtomicBool::new(false),
             shut_down: AtomicBool::new(false),
             known: Mutex::default(),
+            held_write: Arc::default(),
             switches: std::sync::atomic::AtomicU32::new(0),
         }
     }
@@ -382,6 +384,15 @@ impl FakeHid {
         self.shut_down.store(shut_down, Ordering::SeqCst);
     }
 
+    /// Makes the next write wait, as for a host that has not read the report before it, until
+    /// the sender returned is used or dropped. The receiver tells when it waits.
+    pub fn hold_next_write(&self) -> (oneshot::Receiver<()>, oneshot::Sender<()>) {
+        let (waits_tx, waits) = oneshot::channel();
+        let (go, go_rx) = oneshot::channel();
+        *self.held_write.lock().unwrap() = Some((waits_tx, go_rx));
+        (waits, go)
+    }
+
     /// Selects the active mouse function without writing a report.
     pub fn set_absolute_active(&self, active: bool) {
         self.absolute.store(active, Ordering::SeqCst);
@@ -396,6 +407,9 @@ impl FakeHid {
     }
 }
 
+/// See [`FakeHid::hold_next_write`].
+type HeldWrite = Arc<Mutex<Option<(oneshot::Sender<()>, oneshot::Receiver<()>)>>>;
+
 struct FakeHidWriter {
     function: HidFunction,
     reports: Reports,
@@ -403,10 +417,16 @@ struct FakeHidWriter {
     fail: bool,
     time_out: bool,
     shut_down: bool,
+    held_write: HeldWrite,
 }
 
 impl HidWriter for FakeHidWriter {
     fn write_report(&mut self, report: &[u8]) -> std::io::Result<()> {
+        let held = self.held_write.lock().unwrap().take();
+        if let Some((waits, go)) = held {
+            let _ = waits.send(());
+            let _ = go.blocking_recv();
+        }
         if self.fail {
             return Err(std::io::Error::from_raw_os_error(5));
         }
@@ -460,6 +480,7 @@ impl HidDevice for FakeHid {
             fail: self.fail_writes.load(Ordering::SeqCst),
             time_out: self.time_out_writes.load(Ordering::SeqCst),
             shut_down: self.shut_down.load(Ordering::SeqCst),
+            held_write: self.held_write.clone(),
         })))
     }
 
