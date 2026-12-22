@@ -341,7 +341,8 @@ pub trait TransferSink { fn process(&mut self, transfer: &[u8]); } // replay fee
 
 The gadget reports back through `app::Hooks`: `usb_state(UdcState)` on every FunctionFS
 state change (publishes `usb/state` when attached-ness changes; on `Configured` it also
-releases input left held after a HID report timed out, which every keyboard or mouse batch
+releases input left held after a HID report timed out or found the host gone (a bus reset, no
+device node), which every keyboard or mouse batch
 also does first: a host in S3 keeps USB configured), `keyboard_leds(u8)` for
 each LED report read from `bkb`, and `record(&[u8])` for each bulk transfer. The server
 keeps the HID report state and builds the reports (boot keyboard 8 bytes, boot mouse 4,

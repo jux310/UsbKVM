@@ -326,6 +326,7 @@ pub struct FakeHid {
     screen: Option<Arc<FakeScreen>>,
     fail_writes: AtomicBool,
     time_out_writes: AtomicBool,
+    shut_down: AtomicBool,
     /// Mouse function switches (each one a re-plug on a real gadget).
     switches: std::sync::atomic::AtomicU32,
 }
@@ -345,6 +346,7 @@ impl FakeHid {
             screen: None,
             fail_writes: AtomicBool::new(false),
             time_out_writes: AtomicBool::new(false),
+            shut_down: AtomicBool::new(false),
             switches: std::sync::atomic::AtomicU32::new(0),
         }
     }
@@ -373,6 +375,11 @@ impl FakeHid {
         self.time_out_writes.store(time_out, Ordering::SeqCst);
     }
 
+    /// Makes writes fail with ESHUTDOWN (the host reset the bus or is gone).
+    pub fn set_shut_down(&self, shut_down: bool) {
+        self.shut_down.store(shut_down, Ordering::SeqCst);
+    }
+
     /// Selects the active mouse function without writing a report.
     pub fn set_absolute_active(&self, active: bool) {
         self.absolute.store(active, Ordering::SeqCst);
@@ -393,6 +400,7 @@ struct FakeHidWriter {
     screen: Option<Arc<FakeScreen>>,
     fail: bool,
     time_out: bool,
+    shut_down: bool,
 }
 
 impl HidWriter for FakeHidWriter {
@@ -402,6 +410,9 @@ impl HidWriter for FakeHidWriter {
         }
         if self.time_out {
             return Err(std::io::Error::new(std::io::ErrorKind::TimedOut, "the host took no HID report"));
+        }
+        if self.shut_down {
+            return Err(std::io::Error::from_raw_os_error(libc::ESHUTDOWN));
         }
         self.reports.lock().unwrap().push((self.function, report.to_vec()));
         if let (Some(screen), HidFunction::AbsoluteMouse, [1, buttons, x0, x1, y0, y1]) = (&self.screen, self.function, report) {
@@ -440,6 +451,7 @@ impl HidDevice for FakeHid {
             screen: self.screen.clone(),
             fail: self.fail_writes.load(Ordering::SeqCst),
             time_out: self.time_out_writes.load(Ordering::SeqCst),
+            shut_down: self.shut_down.load(Ordering::SeqCst),
         })))
     }
 

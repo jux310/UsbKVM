@@ -172,8 +172,9 @@ pub struct HidController {
     state: Mutex<HidState>,
     /// `--allow-replug`: an explicit mouse type change may switch the mouse function.
     allow_replug: bool,
-    /// A report timed out (the host suspended USB): the host may hold a press whose
-    /// release never got through, so everything is released when it takes reports again.
+    /// A report did not get through because the host suspended USB, reset the bus or is gone:
+    /// it may hold a press whose release never arrived, or have forgotten one the state still
+    /// has, so everything is released when it takes reports again.
     stale: std::sync::atomic::AtomicBool,
     /// The last [`HidController::content_area`].
     content: std::sync::Mutex<Option<ContentArea>>,
@@ -274,17 +275,22 @@ fn log_batch_error(what: &str, error: &BatchError) {
 }
 
 impl HidController {
-    /// Logs a failed batch; a timed-out report marks the input stale (see `stale`).
+    /// Logs a failed batch; a report that timed out or found the host gone marks the input
+    /// stale (see `stale`).
     fn failed(&self, what: &str, error: &BatchError) {
-        if matches!(error, BatchError::Io(e) if e.kind() == std::io::ErrorKind::TimedOut) {
-            self.stale.store(true, std::sync::atomic::Ordering::SeqCst);
+        if matches!(error, BatchError::Io(e) if e.kind() == std::io::ErrorKind::TimedOut || e.raw_os_error() == Some(libc::ESHUTDOWN)) {
+            self.mark_stale();
         }
         log_batch_error(what, error);
     }
 
-    /// After a report timed out: releases the keys and buttons the state holds (the host
-    /// may hold them with no release coming), once the host takes reports again. Called
-    /// when USB is configured again; batches do the same first, under the same lock.
+    fn mark_stale(&self) {
+        self.stale.store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// When the input is stale: releases the keys and buttons the state holds, once the host
+    /// takes reports again. Called when USB is configured again; batches do the same first,
+    /// under the same lock.
     pub async fn release_if_stale(&self) {
         if self.stale.load(std::sync::atomic::Ordering::SeqCst) {
             let mut state = self.state.lock().await;
@@ -308,8 +314,9 @@ impl HidController {
                 Err(e) => Err(e),
             };
             if let Err(e) = result {
-                logger::error_with(what, &e);
-                if e.kind() == std::io::ErrorKind::TimedOut {
+                let timed_out = e.kind() == std::io::ErrorKind::TimedOut;
+                log_batch_error(what, &BatchError::Io(e));
+                if timed_out {
                     return false;
                 }
             }
@@ -329,8 +336,9 @@ impl HidController {
                 Err(e) => Err(e),
             };
             if let Err(e) = result {
-                logger::error_with(what, &e);
-                if e.kind() == std::io::ErrorKind::TimedOut {
+                let timed_out = e.kind() == std::io::ErrorKind::TimedOut;
+                log_batch_error(what, &BatchError::Io(e));
+                if timed_out {
                     return false;
                 }
             }
@@ -436,7 +444,11 @@ impl HidController {
         }
         let writer = match open(&self.device, HidFunction::Keyboard, false).await {
             Ok(Some(w)) => w,
-            Ok(None) => return !self.usb.display_enabled(),
+            Ok(None) => {
+                // The gadget is unbound: the host has no keyboard to hold a key on.
+                self.mark_stale();
+                return !self.usb.display_enabled();
+            }
             Err(e) => {
                 self.failed("Error in HID keyboard gadget", &BatchError::Io(e));
                 return false;
@@ -482,7 +494,10 @@ impl HidController {
     async fn open_mouse(&self, function: HidFunction, switch: bool) -> Result<Box<dyn HidWriter>, PointerResult> {
         match open(&self.device, function, switch && self.allow_replug).await {
             Ok(Some(w)) => Ok(w),
-            Ok(None) => Err(if self.usb.display_enabled() { PointerResult::Failed } else { PointerResult::Sent }),
+            Ok(None) => {
+                self.mark_stale();
+                Err(if self.usb.display_enabled() { PointerResult::Failed } else { PointerResult::Sent })
+            }
             Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => Err(PointerResult::SwitchRefused),
             Err(e) => {
                 self.failed("Error in HID mouse gadget", &BatchError::Io(e));
@@ -717,6 +732,33 @@ mod tests {
         hid.set_fail_writes(false);
         c.release_if_stale().await;
         assert!(hid.take(HidFunction::Keyboard).is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_host_that_reset_holds_nothing() {
+        const F2: u8 = 0x3B;
+        let (c, hid) = controller();
+        // The host restarts with F2 and a button down: the bus reset disables the functions
+        // before their releases.
+        assert!(c.send_keyboard(&[KeyScan::new(F2, true)], false).await);
+        assert!(c.send_absolute_mouse(&[PointerEvent::new(buttons::LEFT, 0, Some((10, 20)), 0, 0)], false, false).await.sent());
+        hid.set_shut_down(true);
+        assert!(!c.send_keyboard(&[KeyScan::new(F2, false)], false).await);
+        hid.set_shut_down(false);
+        hid.take(HidFunction::Keyboard);
+        c.release_if_stale().await;
+        assert!(c.held().await.is_empty());
+        hid.take(HidFunction::Keyboard);
+        // The next press is sent, and nothing else goes with it.
+        assert!(c.send_keyboard(&[KeyScan::new(F2, true), KeyScan::new(F2, false), KeyScan::new(4, true)], false).await);
+        assert_eq!(hid.take(HidFunction::Keyboard), vec![vec![0, 0, F2, 0, 0, 0, 0, 0], vec![0; 8], vec![0, 0, 4, 0, 0, 0, 0, 0]]);
+
+        // The same when the gadget is unbound meanwhile (no device node).
+        hid.set_present(false);
+        c.send_keyboard(&[KeyScan::new(4, false)], false).await;
+        hid.set_present(true);
+        assert!(c.send_keyboard(&[KeyScan::new(5, true)], false).await);
+        assert_eq!(c.held().await.keys, vec![5]);
     }
 
     #[tokio::test]

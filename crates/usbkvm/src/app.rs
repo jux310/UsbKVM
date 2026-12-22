@@ -181,8 +181,8 @@ impl Hooks {
     /// Call on every FunctionFS state change with the UDC state read then; publishes a
     /// `usb/state` event when the attached state changed.
     pub fn usb_state(&self, state: UdcState) {
-        // Configured again (after a suspend, say): release what a timed-out report may have
-        // left pressed on the host.
+        // Configured again (after a suspend or a bus reset, say): release what a report that
+        // did not get through may have left pressed.
         if state == UdcState::Configured
             && let Some(runtime) = &self.app.runtime
         {
