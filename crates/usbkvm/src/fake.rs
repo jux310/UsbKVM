@@ -325,6 +325,8 @@ pub struct FakeHid {
     fail_writes: AtomicBool,
     time_out_writes: AtomicBool,
     shut_down: AtomicBool,
+    /// The functions whose device node was found before (`UsbHid` keeps their paths).
+    known: Mutex<Vec<HidFunction>>,
     /// Mouse function switches (each one a re-plug on a real gadget).
     switches: std::sync::atomic::AtomicU32,
 }
@@ -345,6 +347,7 @@ impl FakeHid {
             fail_writes: AtomicBool::new(false),
             time_out_writes: AtomicBool::new(false),
             shut_down: AtomicBool::new(false),
+            known: Mutex::default(),
             switches: std::sync::atomic::AtomicU32::new(0),
         }
     }
@@ -358,7 +361,8 @@ impl FakeHid {
         Self { screen: Some(screen), ..Self::new() }
     }
 
-    /// Whether the device nodes exist (false: `open` returns `Ok(None)`).
+    /// Whether the device nodes exist. Without them `open` returns `Ok(None)`, but the first
+    /// one of a function opened before fails: only then is its known path given up.
     pub fn set_present(&self, present: bool) {
         self.present.store(present, Ordering::SeqCst);
     }
@@ -440,8 +444,14 @@ impl HidDevice for FakeHid {
             self.absolute.store(absolute, Ordering::SeqCst);
             self.switches.fetch_add(1, Ordering::SeqCst);
         }
+        let mut known = self.known.lock().unwrap();
         if !self.present.load(Ordering::SeqCst) {
-            return Ok(None);
+            let Some(i) = known.iter().position(|f| *f == function) else { return Ok(None) };
+            known.remove(i);
+            return Err(std::io::Error::from_raw_os_error(libc::ENOENT));
+        }
+        if !known.contains(&function) {
+            known.push(function);
         }
         Ok(Some(Box::new(FakeHidWriter {
             function,

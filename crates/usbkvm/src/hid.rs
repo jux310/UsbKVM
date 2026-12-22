@@ -305,7 +305,10 @@ impl HidController {
     /// Logs a failed batch; a report that timed out or found the host gone marks the input
     /// stale (see `stale`).
     fn failed(&self, what: &str, error: &BatchError) {
-        if matches!(error, BatchError::Io(e) if e.kind() == std::io::ErrorKind::TimedOut || e.raw_os_error() == Some(libc::ESHUTDOWN)) {
+        let BatchError::Io(e) = error else { return log_batch_error(what, error) };
+        // ENOENT, ENXIO, ENODEV: the device node known from before the gadget was unbound.
+        let host_gone = matches!(e.raw_os_error(), Some(libc::ESHUTDOWN | libc::ENOENT | libc::ENXIO | libc::ENODEV));
+        if host_gone || e.kind() == std::io::ErrorKind::TimedOut {
             self.mark_stale();
         }
         log_batch_error(what, error);
@@ -797,12 +800,18 @@ mod tests {
         assert!(c.send_keyboard(&[KeyScan::new(F2, true), KeyScan::new(F2, false), KeyScan::new(4, true)], false).await);
         assert_eq!(hid.take(HidFunction::Keyboard), vec![vec![0, 0, F2, 0, 0, 0, 0, 0], vec![0; 8], vec![0, 0, 4, 0, 0, 0, 0, 0]]);
 
-        // The same when the gadget is unbound meanwhile (no device node).
-        hid.set_present(false);
-        c.send_keyboard(&[KeyScan::new(4, false)], false).await;
-        hid.set_present(true);
-        assert!(c.send_keyboard(&[KeyScan::new(5, true)], false).await);
-        assert_eq!(c.held().await.keys, vec![5]);
+        // The same when the gadget is unbound meanwhile: the known device node is gone, and
+        // then there is none.
+        for (held, next) in [(4, 5), (5, 6)] {
+            hid.set_present(false);
+            assert!(!c.send_keyboard(&[KeyScan::new(held, false)], false).await);
+            if held == 5 {
+                assert!(!c.send_keyboard(&[KeyScan::new(held, false)], false).await);
+            }
+            hid.set_present(true);
+            assert!(c.send_keyboard(&[KeyScan::new(next, true)], false).await);
+            assert_eq!(c.held().await.keys, vec![next]);
+        }
     }
 
     #[tokio::test]
