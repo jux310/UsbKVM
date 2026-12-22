@@ -40,13 +40,15 @@ KVM over IP through a single USB port. The device presents itself to the host as
 
 ## Quick start
 
-Build the Pi binary (needs Docker):
+On the computer you build from (macOS or Linux) you need [Rust](https://rustup.rs/) 1.89 or later, Docker (BuildKit, running) and OpenSSL (on macOS from Homebrew: the system's cannot make the login password's hash), plus an SSH key for the Pi. For the Pi: a Raspberry Pi Zero 2 W, a microSD card with Raspberry Pi OS Lite 64-bit (Trixie or later) and a USB data cable to the host.
+
+Build the Pi binary in Docker:
 
 ```shell
 cargo xtask build-pi        # writes target/pi/usbkvm
 ```
 
-Prepare a Raspberry Pi OS Lite 64-bit SD card. Copy `.env.example` to `.env` and fill it in first (`PI_USER`, `PI_PASSWORD`, `SSH_PUBKEY_FILE`, `WIFI_COUNTRY`, and optionally the host's keyboard layout); `.env` stays out of Git:
+Prepare the SD card: `BOOTFS_DIR` is where its boot partition is mounted (`/Volumes/bootfs` on macOS). Copy `.env.example` to `.env` and fill it in first (`PI_USER`, `PI_PASSWORD`, `SSH_PUBKEY_FILE`, `WIFI_COUNTRY`, and optionally the host's keyboard layout); `.env` stays out of Git:
 
 ```shell
 cargo xtask prepare-sd BOOTFS_DIR target/pi/usbkvm

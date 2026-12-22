@@ -53,7 +53,7 @@ pub fn descriptors_blob(fs: &[Descriptor], hs: &[Descriptor], ss: &[Descriptor],
 pub fn strings_blob(lang: u16, strings: &[&str]) -> Result<Vec<u8>, InvalidStrings>;
 pub struct ControlRequest { pub request_type: u8, pub request: u8, pub value: u16, pub index: u16, pub length: u16 }
 impl ControlRequest { from_bytes, to_bytes, is_in, is_device_recipient, is_interface_recipient,
-    is_endpoint_recipient, is_standard, is_class, is_vendor, is_get_descriptor }
+    is_standard, is_class, is_vendor, is_get_descriptor }
 pub enum Event { Bind, Unbind, Enable, Disable, Setup(ControlRequest), Suspend, Resume, Unknown(u8) }
 
 // ffs: ep0 and endpoint files
@@ -327,6 +327,7 @@ pub trait Usb {                          // usbg
     fn bind(&self) -> io::Result<()>;
     fn soft_connect(&self, connect: bool) -> io::Result<()>;
     fn display_enabled(&self) -> bool;   // DisplayLink function enabled by the host
+    fn host_driver(&self) -> HostDriver; // what the host's DisplayLink driver showed of itself
 }
 pub trait StatisticsSource { fn snapshot(&self) -> Statistics; } // statistics line counters, ns
 pub trait Gadget {                       // usbg + displaylink + video publisher
@@ -613,7 +614,7 @@ pub mod yuv { PlaneSizes, convert, rgb565_row_to_rgbx, rgb565_to_rgbx }
 pub mod v4l2 { V4l2Encoder::{is_available, open, begin_frame, pending_frame, finish_frame, encode}, V4l2Options, DEFAULT_DEVICE } // RGB565 to H.264
 
 pub struct RectStreamHub;                       // Clone; new(Arc<FrameStore>)
-impl RectStreamHub { pub fn subscribe(&self, EncoderSettings) -> RectSubscription; pub fn active_groups(&self) -> Vec<EncoderSettings>; }
+impl RectStreamHub { pub fn subscribe(&self, EncoderSettings) -> Option<RectSubscription>; /* None above 4 settings */ pub fn active_groups(&self) -> Vec<EncoderSettings>; }
 impl RectSubscription { pub fn next(&self) -> impl Future<Output = Option<RectPacket>>;
     pub fn next_blocking(&self, Option<Duration>) -> Option<Option<RectPacket>>; } // drop = leave
 pub struct H264Hub;                             // Clone; new(Arc<FrameStore>, H264Options { bitrate: 6_000_000, fps: 30, device })

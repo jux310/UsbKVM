@@ -10,7 +10,7 @@ cargo xtask build-pi
 
 This builds the web UI, then the `usbkvm` binary with the release profile for the Cortex-A53, and writes `target/pi/usbkvm`. Dependencies stay compiled in Docker's build cache, so later builds only compile the workspace.
 
-For development (Rust 1.89 or later, plus Chrome for the contrast check):
+For development (Rust 1.89 or later and libturbojpeg: `brew install jpeg-turbo` on macOS, `libturbojpeg0-dev` on Debian; plus Chrome for the contrast check):
 
 ```shell
 rustup target add wasm32-unknown-unknown

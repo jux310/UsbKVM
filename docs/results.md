@@ -129,7 +129,7 @@ after the recording was in the page cache):
 | 2 | 0.88 s | 45.0 | 22-24 MB |
 | 3 | 0.65 s | 60.9 | 27 MB |
 
-## Rust daemon, live on Windows (2026-11-25, `master` e8f5abb)
+## Rust daemon, live on Windows (2026-11-25)
 
 Deployed after a Windows reboot with `cargo xtask deploy` (one re-plug). Windows
 took the display at 1600x900; keyboard, absolute mouse, screenshots and the
@@ -141,7 +141,7 @@ measured (H.264 stream, 20 s):
 | Idle lock screen | 0 kB/s | 0 fps | 1 fps | 0.1% | 71 MB |
 | Cursor moving over the lock screen | 3 kB/s | 17.5 fps | 10.3 fps at 30.5 ms | 3.5% | 71 MB |
 
-## Rust daemon, live on Windows, unlocked desktop (2026-11-25 night, `master` 2d736f1)
+## Rust daemon, live on Windows, unlocked desktop (2026-11-25 night)
 
 Deployed after a Windows reboot with `cargo xtask deploy` (one re-plug). Windows
 extends the desktop onto the UsbKVM display at 1600x900 (third screen, next to
@@ -201,7 +201,7 @@ Other results:
 - Decoder parity after the Fill16 byte swap: the recording's framebuffer
   SHA-256 is still `009A284BC921B943` (sequential and 3 workers).
 
-## Rust daemon after the live runs (2026-11-25 night, `master` 2d736f1 + unit changes)
+## Rust daemon after the live runs (2026-11-25 night, with unit changes)
 
 Displays duplicated (panel, a JetKVM on HDMI and UsbKVM; Windows scales its
 1920x1080 desktop to UsbKVM's 1600x900), so these rows (`arena2-*`, `mmap128k-*`) are
@@ -211,7 +211,7 @@ not comparable with the extended-mode `live-*` rows above.
   desktop extended and the laptop panel as main display, a click at the centre of the
   UsbKVM screen landed at the centre of the panel. Duplicated (or with UsbKVM as the
   main display) it lands where it should. Keyboard and screenshots work either way.
-- MCP server (`tools/usbkvm-mcp`) over stdio against the live target: `info`,
+- MCP server (`crates/usbkvm-mcp`) over stdio against the live target: `info`,
   `screenshot`, `key`, `type_text`, `click`, `act`, `wait_for_change` and `scroll`
   all work.
 - Memory: `MALLOC_ARENA_MAX=2` did not help live (95 MB after the same runs).
@@ -252,7 +252,7 @@ not comparable with the extended-mode `live-*` rows above.
   no under-voltage at full load. A 3.x port could only add power headroom, which this
   port does not need; the Pi is USB 2.0 only.
 
-## Re-plugs in one Windows boot (2026-11-26, `master` 04746e8 and 137d904)
+## Re-plugs in one Windows boot (2026-11-26)
 
 Windows booted at 17:36; the Pi's controller wedged and `usbkvm-recover` rebooted it
 (first plug about 17:39). Then five service restarts with `cargo xtask deploy` in the same
