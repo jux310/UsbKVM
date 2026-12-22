@@ -132,7 +132,7 @@ fn padding_noop_flush_and_incomplete() {
     assert_eq!(d.take_events().errors, 1);
     // A single byte left over is not processed.
     assert_eq!(d.process(&[0, 0, 0]), 2);
-    // The first command incomplete: 0 (the sequential decoder then drops the bytes).
+    // The first command incomplete: 0 (the decoders carry it whole).
     assert_eq!(d.process(&[0xaf, 0x68, 0, 0, 0, 2, 1, 2]), 0);
     // An incomplete command after a complete one: its offset.
     assert_eq!(d.process(&[0xaf, 0xa0, 0xaf, 0x68, 0, 0, 0, 2, 1, 2]), 2);

@@ -135,8 +135,8 @@ impl Device {
     /// Processes a command stream (one USB transfer, with any bytes carried
     /// from the previous one in front).
     /// Returns the bytes processed: up to the first incomplete command (0 if
-    /// it is the first one; the caller carries the rest when this is > 0),
-    /// or the whole stream after an unknown or invalid command (the rest is
+    /// it is the first one; the caller puts the rest in front of the next
+    /// transfer), or the whole stream after an unknown or invalid command (the rest is
     /// dropped and recorded in [`Events::errors`]).
     pub fn process(&mut self, stream: &[u8]) -> usize {
         self.run(stream, false).consumed
