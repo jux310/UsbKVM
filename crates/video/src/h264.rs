@@ -24,13 +24,12 @@ use crate::tiles::DirtyTiles;
 use crate::v4l2::{DEFAULT_DEVICE, V4l2Encoder, V4l2Options};
 use crate::wire::{H264_HEADER_SIZE, h264_header};
 use std::collections::VecDeque;
-use std::future::Future;
+use std::future::{Future, poll_fn};
 use std::io;
 use std::ops::Deref;
-use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
-use std::task::{Context, Poll, Waker};
+use std::task::{Poll, Waker};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
@@ -86,8 +85,6 @@ struct State {
 struct Subscriber {
     id: u64,
     queue: VecDeque<H264Packet>,
-    handed: Option<H264Packet>,
-    waiting: bool,
     waker: Option<Waker>,
     needs_key_frame: bool,
 }
@@ -118,7 +115,7 @@ impl H264Hub {
             let mut state = lock(&inner.state);
             let id = state.next_id;
             state.next_id += 1;
-            state.subscribers.push(Subscriber { id, queue: VecDeque::new(), handed: None, waiting: false, waker: None, needs_key_frame: true });
+            state.subscribers.push(Subscriber { id, queue: VecDeque::new(), waker: None, needs_key_frame: true });
             if state.running.is_none() {
                 let stop = Arc::new(AtomicBool::new(false));
                 state.running = Some(stop.clone());
@@ -192,14 +189,9 @@ impl Inner {
                 continue;
             }
 
-            if subscriber.waiting {
-                subscriber.waiting = false;
-                subscriber.handed = Some(packet.clone());
-                if let Some(waker) = subscriber.waker.take() {
-                    waker.wake();
-                }
-            } else {
-                subscriber.queue.push_back(packet.clone());
+            subscriber.queue.push_back(packet.clone());
+            if let Some(waker) = subscriber.waker.take() {
+                waker.wake();
             }
         }
     }
@@ -386,8 +378,20 @@ pub struct H264Subscription {
 
 impl H264Subscription {
     /// The next access unit with its header; `None` when the stream ended.
-    pub fn next(&self) -> H264Next<'_> {
-        H264Next { subscription: self, registered: false }
+    pub fn next(&self) -> impl Future<Output = Option<H264Packet>> + '_ {
+        poll_fn(|cx| {
+            let mut state = lock(&self.hub.state);
+            let Some(subscriber) = state.subscribers.iter_mut().find(|s| s.id == self.id) else {
+                return Poll::Ready(None);
+            };
+            let Some(packet) = subscriber.queue.pop_front() else {
+                subscriber.waker = Some(cx.waker().clone());
+                return Poll::Pending;
+            };
+            drop(state);
+            self.hub.wake.set(); // room for another frame
+            Poll::Ready(Some(packet))
+        })
     }
 
     /// Blocking [`next`](Self::next): `None` on timeout, `Some(None)` at the end.
@@ -413,63 +417,6 @@ impl Drop for H264Subscription {
             stop.store(true, Ordering::Release);
             drop(state);
             self.hub.wake.set();
-        }
-    }
-}
-
-/// Future of [`H264Subscription::next`].
-pub struct H264Next<'a> {
-    subscription: &'a H264Subscription,
-    registered: bool,
-}
-
-impl Future for H264Next<'_> {
-    type Output = Option<H264Packet>;
-
-    fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<H264Packet>> {
-        let hub = &self.subscription.hub;
-        let id = self.subscription.id;
-        let mut state = lock(&hub.state);
-        let Some(subscriber) = state.subscribers.iter_mut().find(|s| s.id == id) else {
-            return Poll::Ready(None);
-        };
-
-        if let Some(packet) = subscriber.handed.take() {
-            subscriber.waiting = false;
-            subscriber.waker = None;
-            self.registered = false;
-            return Poll::Ready(Some(packet));
-        }
-
-        if let Some(packet) = subscriber.queue.pop_front() {
-            subscriber.waiting = false;
-            subscriber.waker = None;
-            self.registered = false;
-            drop(state);
-            hub.wake.set(); // room for another frame
-            return Poll::Ready(Some(packet));
-        }
-
-        subscriber.waiting = true;
-        subscriber.waker = Some(cx.waker().clone());
-        let first = !self.registered;
-        self.registered = true;
-        drop(state);
-        if first {
-            hub.wake.set();
-        }
-        Poll::Pending
-    }
-}
-
-impl Drop for H264Next<'_> {
-    fn drop(&mut self) {
-        if self.registered {
-            let mut state = lock(&self.subscription.hub.state);
-            if let Some(subscriber) = state.subscribers.iter_mut().find(|s| s.id == self.subscription.id) {
-                subscriber.waiting = false;
-                subscriber.waker = None;
-            }
         }
     }
 }
@@ -572,7 +519,7 @@ mod tests {
             state: Mutex::new(State { subscribers: Vec::new(), next_id: 1, running: None, thread: None, key_frame_requested: false }),
         };
         let join = |id| {
-            lock(&inner.state).subscribers.push(Subscriber { id, queue: VecDeque::new(), handed: None, waiting: false, waker: None, needs_key_frame: true });
+            lock(&inner.state).subscribers.push(Subscriber { id, queue: VecDeque::new(), waker: None, needs_key_frame: true });
         };
         let frame = |key| H264Packet::new(&[0, 0, 0, 1], 64, 64, key, None, 0);
         // (needs_key_frame, queued frames) of each viewer.
@@ -630,5 +577,39 @@ mod tests {
         assert!(matches!(sub.next_blocking(Some(Duration::from_secs(5))), Some(None)));
         drop(sub);
         assert_eq!(hub.viewers(), 0);
+    }
+
+    #[test]
+    fn next_waits_takes_in_order_and_ends() {
+        struct Woken(AtomicBool);
+        impl std::task::Wake for Woken {
+            fn wake(self: Arc<Self>) {
+                self.0.store(true, Ordering::Release);
+            }
+        }
+
+        let options = H264Options { device: "/nonexistent/video11".into(), ..H264Options::default() };
+        let hub = H264Hub::new(FrameStore::new(64 * 64, 64, 64), options);
+        lock(&hub.inner.state).subscribers.push(Subscriber { id: 1, queue: VecDeque::new(), waker: None, needs_key_frame: true });
+        let viewer = H264Subscription { hub: hub.inner.clone(), id: 1 };
+        let woken = Arc::new(Woken(AtomicBool::new(false)));
+        let waker = Waker::from(woken.clone());
+        let mut cx = std::task::Context::from_waker(&waker);
+        let mut poll = || std::pin::pin!(viewer.next()).poll(&mut cx).map(|packet| packet.map(|p| p.sequence()));
+
+        assert_eq!(poll(), Poll::Pending);
+        for n in 1..=3 {
+            hub.inner.deliver(H264Packet::new(&[0, 0, 0, 1], 64, 64, n == 1, None, n));
+        }
+        assert!(woken.0.swap(false, Ordering::AcqRel));
+        for n in 1..=3 {
+            assert_eq!(poll(), Poll::Ready(Some(n)));
+        }
+        assert_eq!(poll(), Poll::Pending);
+
+        // The encoder fails: here it does not even open.
+        run(hub.inner.clone(), Arc::new(AtomicBool::new(false)), None);
+        assert!(woken.0.load(Ordering::Acquire));
+        assert_eq!(poll(), Poll::Ready(None));
     }
 }
