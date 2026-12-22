@@ -8,7 +8,7 @@ With Docker (BuildKit), for arm64 Linux:
 cargo xtask build-pi
 ```
 
-This builds the web UI, then the `usbkvm` binary with the release profile for the Cortex-A53, and writes `target/pi/usbkvm`.
+This builds the web UI, then the `usbkvm` binary with the release profile for the Cortex-A53, and writes `target/pi/usbkvm`. Dependencies stay compiled in Docker's build cache, so later builds only compile the workspace.
 
 For development (Rust 1.89 or later, plus Chrome for the contrast check):
 

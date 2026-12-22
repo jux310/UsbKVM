@@ -706,7 +706,8 @@ context is the repository minus `.dockerignore`): a stage on the build machine's
 `target/web` (the wasm32 target and the wasm-bindgen CLI of the version in `Cargo.lock`), a
 Rust stage (arm64, glibc 2.36, `-C target-cpu=cortex-a53`) builds the
 `usbkvm` binary with static libturbojpeg and checks that it links nothing beyond
-glibc and libgcc. `cargo xtask deploy` runs that build and installs it after `usbkvm --self-test` passed on the
+glibc and libgcc. Both stages keep compiled dependencies in BuildKit's cache and rebuild the
+workspace's own crates every time. `cargo xtask deploy` runs that build and installs it after `usbkvm --self-test` passed on the
 Pi, and restarts in place (`systemctl reload`). When the reload fails it restarts the service
 (a re-plug, at most every 5 minutes: it waits until then). The build saved for `--rollback`
 is the running one, with the unit it started with (`/run/usbkvm.service`) and the web UI
