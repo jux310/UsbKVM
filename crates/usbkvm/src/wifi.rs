@@ -216,15 +216,32 @@ impl Wifi {
 
     async fn list(&self) -> Result<Vec<WifiNetwork>, WifiError> {
         let mut networks = Vec::new();
-        for line in self.run(&["-t", "-f", "NAME,UUID,TYPE,ACTIVE", "connection", "show"]).await?.lines() {
+        for line in self.run(&["-t", "-f", "NAME,UUID,TYPE,STATE", "connection", "show"]).await?.lines() {
             let fields = split_terse(line);
-            let [name, id, kind, active] = fields.as_slice() else { continue };
+            let [name, id, kind, state] = fields.as_slice() else { continue };
             if kind != "802-11-wireless" || name == AP_CONNECTION {
                 continue;
             }
-            let ssid = self.run(&["-t", "-g", "802-11-wireless.ssid", "connection", "show", "uuid", id]).await?;
-            let ssid = split_terse(ssid.trim_end_matches('\n')).concat();
-            networks.push(WifiNetwork { id: id.clone(), ssid, connected: active == "yes" });
+            // Not while it is `activating`: that try can take long, and fail.
+            networks.push(WifiNetwork { id: id.clone(), ssid: String::new(), connected: state == "activated" });
+        }
+        if networks.is_empty() {
+            return Ok(networks);
+        }
+        // The names of all of them at once, as `connection.uuid:<id>` and
+        // `802-11-wireless.ssid:<name>` lines; nmcli escapes nothing in this form.
+        let mut args = vec!["-t", "-f", "connection.uuid,802-11-wireless.ssid", "connection", "show"];
+        args.extend(networks.iter().flat_map(|n| ["uuid", n.id.as_str()]));
+        let names = self.run(&args).await?;
+        let mut id = "";
+        for line in names.lines() {
+            if let Some(uuid) = line.strip_prefix("connection.uuid:") {
+                id = uuid;
+            } else if let Some(ssid) = line.strip_prefix("802-11-wireless.ssid:")
+                && let Some(network) = networks.iter_mut().find(|n| n.id == id)
+            {
+                network.ssid = ssid.to_owned();
+            }
         }
         networks.sort_by(|a, b| b.connected.cmp(&a.connected).then_with(|| a.ssid.cmp(&b.ssid)));
         Ok(networks)
@@ -282,8 +299,8 @@ impl Wifi {
 
     /// Saves a network. With the access point on, the supervisor then tries it, and it
     /// replaces a saved network of the same name once it is joined (that one did not
-    /// connect, or the access point would be off). `from_setup`: the request came over the setup network (without the
-    /// password), so it is refused once the access point is off.
+    /// connect, or the access point would be off). `from_setup`: the request came over the
+    /// setup network, so it is refused once the access point is off.
     pub async fn add(&self, ssid: &str, password: &str, from_setup: bool) -> Result<Vec<WifiNetwork>, WifiError> {
         if let Some(error) = validate(ssid, password) {
             return Err(WifiError::Refused(error));
@@ -867,13 +884,14 @@ mod tests {
 d=$(dirname "$0")
 echo "$*" >> "$d/calls"
 case "$*" in
-"-t -f NAME,UUID,TYPE,ACTIVE connection show") cat "$d/list" ;;
-"-t -g 802-11-wireless.ssid connection show uuid "*) grep "^$7 " "$d/ssids" | cut -d' ' -f2- ;;
+"-t -f NAME,UUID,TYPE,STATE connection show") cat "$d/list" ;;
+"-t -f connection.uuid,802-11-wireless.ssid connection show uuid "*) shift 5
+  while [ $# -gt 0 ]; do echo "connection.uuid:$2"; echo "802-11-wireless.ssid:$(grep "^$2 " "$d/ssids" | cut -d' ' -f2-)"; echo; shift 2; done ;;
 "-t -f DEVICE,TYPE,STATE,CONNECTION device") [ -f "$d/uap0" ] && cat "$d/apdev"; cat "$d/device" ;;
 "-t -f DEVICE device") cut -d: -f1 "$d/device"; [ -f "$d/uap0" ] && echo uap0 ;;
 "connection delete id usbkvm-setup") exit 10 ;;
 "connection add type wifi ifname "*) ;;
-"connection add "*) n=$(wc -l < "$d/ssids" | tr -d ' '); echo "$6:u$n:802-11-wireless:no" >> "$d/list"; echo "u$n $6" >> "$d/ssids" ;;
+"connection add "*) n=$(wc -l < "$d/ssids" | tr -d ' '); echo "$6:u$n:802-11-wireless:" >> "$d/list"; echo "u$n $6" >> "$d/ssids" ;;
 "connection delete uuid "*) grep -v ":$4:" "$d/list" > "$d/l2"; mv "$d/l2" "$d/list" ;;
 "connection modify id usbkvm-setup "*|"connection modify uuid "*" connection.autoconnect yes") ;;
 "connection up id usbkvm-setup") if [ -f "$d/uap0" ]; then echo "uap0:wifi:connected:usbkvm-setup" > "$d/apdev"; else echo "wlan0:wifi:connected:usbkvm-setup" > "$d/device"; fi ;;
@@ -996,7 +1014,7 @@ esac
 
         // Removing the network in use answers first, forgets it a moment later, and the
         // access point comes up.
-        write("list", &read("list").replace(":no\n", ":yes\n"));
+        write("list", &read("list").replace(":\n", ":activated\n"));
         let networks = wifi.remove(&wifi.networks().await.unwrap()[0].id).await.unwrap();
         assert!(networks.is_empty());
         wait_until("Home is forgotten", async || wifi.networks().await.unwrap().is_empty()).await;
@@ -1070,7 +1088,7 @@ esac
         let dir = fake_tools(
             "keepsaved",
             &[
-                ("list", "Home:u0:802-11-wireless:no\n"),
+                ("list", "Home:u0:802-11-wireless:\n"),
                 ("ssids", "u0 Home\n"),
                 ("device", "wlan0:wifi:disconnected:\n"),
                 ("good", ""),
@@ -1101,7 +1119,7 @@ esac
     async fn the_network_the_pi_is_on_is_never_replaced() {
         // The access point on (another setup client, or one whose result was shown) and the
         // Pi on Home: adding Home again would take the Pi off it.
-        let dir = fake_tools("keep", &[("list", "Home:u0:802-11-wireless:yes\n"), ("ssids", "u0 Home\n"), ("device", "wlan0:wifi:connected:Home\n")]);
+        let dir = fake_tools("keep", &[("list", "Home:u0:802-11-wireless:activated\n"), ("ssids", "u0 Home\n"), ("device", "wlan0:wifi:connected:Home\n")]);
         let wifi =
             Wifi::with_timing(dir.join("nmcli"), Some(SetupAp { ssid: "UsbKVM".into(), password: String::new() }), quick()).with_ip_conf(dir.join("conf"));
         wifi.ap_on.store(true, Ordering::Relaxed);
@@ -1109,6 +1127,20 @@ esac
         assert!(refused.contains("connected to 'Home' already"), "{refused}");
         let calls = std::fs::read_to_string(dir.join("calls")).unwrap();
         assert!(!calls.contains("connection delete") && !calls.contains("connection add"), "{calls}");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_saved_network_still_being_tried_can_get_a_new_password() {
+        // Its password changed: NetworkManager keeps trying the old one.
+        let dir = fake_tools("activating", &[("list", "Home:u0:802-11-wireless:activating\n"), ("ssids", "u0 Home\n")]);
+        let wifi = Wifi::with_timing(dir.join("nmcli"), Some(SetupAp { ssid: "UsbKVM".into(), password: String::new() }), quick());
+        wifi.ap_on.store(true, Ordering::Relaxed);
+        assert!(!wifi.networks().await.unwrap()[0].connected);
+        wifi.add("Home", "12345678", true).await.unwrap();
+        assert_eq!(wifi.response(vec![]).joining.as_deref(), Some("Home"));
+        assert_eq!(*locked(&wifi.replacing), ["u0"]);
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }
