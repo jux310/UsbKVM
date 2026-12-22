@@ -2,12 +2,14 @@
 //! (`crates/webui/src/probe.rs`) into `target/contrast`, serves it with a mock of the
 //! `/kvm/*` API, opens each view and state in headless Chrome and fails when a text is under
 //! 4.5:1 (3:1 when large) or a field, select or switch is under 3:1 against what surrounds it.
+//! Then it types, drags and touches in the viewer and checks the input requests ([`input`]).
 //! `--dist DIR` checks an already built web UI with the probe instead.
 //! `--screenshots DIR` also saves the desktop, phone and settings views as PNGs.
 //!
 //! Chrome: `CHROME`, else Google Chrome or Chromium where they usually are.
 
 mod chrome;
+mod input;
 mod mock;
 
 use std::path::{Path, PathBuf};
@@ -460,5 +462,7 @@ pub fn run(args: &[String]) -> Res<()> {
         return Err(format!("{failures} contrast failures"));
     }
     println!("contrast and layout ok in {} views in light and dark", views.len());
+    let checks = input::run(&browser, &origin, &state)?;
+    println!("input ok in {checks} checks");
     Ok(())
 }

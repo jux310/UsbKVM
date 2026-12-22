@@ -1,13 +1,13 @@
 //! A mock of the `/kvm/*` API around a built web UI: the screen is a 1920x1080 gradient as
 //! one JPEG rect, there is no H.264, and the state each view needs (USB, video, agents,
 //! password, the setup network) is switched between views. `/test/screen-streams` says how
-//! many screen streams are open.
+//! many screen streams are open. The input it gets is kept, and requests fail on demand.
 
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::{Component, Path, PathBuf};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
@@ -23,6 +23,10 @@ pub struct Flags {
     replug_allowed: AtomicBool,
     /// Screen streams open now.
     screen_streams: AtomicUsize,
+    /// The bodies of the `/kvm/keyboard` and `/kvm/pointer` requests, with their paths.
+    input: Mutex<Vec<(String, Value)>>,
+    /// A path and how many of its next requests fail.
+    fail: Mutex<(String, u32)>,
 }
 
 #[derive(Clone, Default)]
@@ -41,6 +45,31 @@ impl State {
         self.0.agents_paused.store(agents_paused, Ordering::SeqCst);
         self.0.password_set.store(password_set, Ordering::SeqCst);
         self.0.logged_out.store(false, Ordering::SeqCst);
+        self.fail_next("", 0);
+        self.clear_input();
+    }
+
+    /// The `list` ("keys" or "events") of every request to `path` that did not fail, in order.
+    pub fn input(&self, path: &str, list: &str) -> Vec<Value> {
+        let input = self.0.input.lock().unwrap();
+        input.iter().filter(|(p, _)| p == path).flat_map(|(_, body)| body[list].as_array().cloned().unwrap_or_default()).collect()
+    }
+
+    pub fn clear_input(&self) {
+        self.0.input.lock().unwrap().clear();
+    }
+
+    /// Fails the next `count` requests to `path`.
+    pub fn fail_next(&self, path: &str, count: u32) {
+        *self.0.fail.lock().unwrap() = (path.to_owned(), count);
+    }
+
+    /// Whether a request to `path` is one to fail.
+    fn fails(&self, path: &str) -> bool {
+        let mut fail = self.0.fail.lock().unwrap();
+        let fails = fail.0 == path && fail.1 > 0;
+        fail.1 -= u32::from(fails);
+        fails
     }
 }
 
@@ -113,7 +142,15 @@ fn handle(mut stream: TcpStream, dist: &Path, state: &State, jpeg: &[u8]) -> std
     let flags = &state.0;
     let json = |stream: &mut TcpStream, value: Value| respond(stream, "200 OK", Some("application/json"), value.to_string().as_bytes());
 
+    if state.fails(path) {
+        return respond(&mut stream, "500 Internal Server Error", None, b"");
+    }
     match path {
+        "/kvm/keyboard" | "/kvm/pointer" if method == "POST" => {
+            let body = serde_json::from_slice(&body).unwrap_or_default();
+            flags.input.lock().unwrap().push((path.to_owned(), body));
+            respond(&mut stream, "204 No Content", None, b"")
+        }
         "/kvm/screen.webrtc" => respond(&mut stream, "404 Not Found", None, b""),
         "/kvm/screen.mjpeg" if flags.video_fails.load(Ordering::SeqCst) => respond(&mut stream, "503 Service Unavailable", None, b""),
         "/kvm/screen.mjpeg" => {

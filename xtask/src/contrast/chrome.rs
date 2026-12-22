@@ -159,7 +159,7 @@ impl Drop for Browser {
 }
 
 impl Page<'_> {
-    fn call(&self, method: &str, params: Value) -> Result<Value, String> {
+    pub fn call(&self, method: &str, params: Value) -> Result<Value, String> {
         self.browser.call(method, params, Some(&self.session))
     }
 
