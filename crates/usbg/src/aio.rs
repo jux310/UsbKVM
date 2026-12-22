@@ -102,10 +102,10 @@ impl AsRawFd for BulkReader {
 
 impl BulkReader {
     /// Sets up an AIO context and `queued + 1` buffers of
-    /// `transfer_size` bytes for `file` (an OUT endpoint opened
-    /// blocking with [`crate::ffs::open_ep`]). Nothing is submitted yet; call
-    /// [`BulkReader::submit`] (on FunctionFS it waits until the host enables
-    /// the endpoint) or just [`BulkReader::next`].
+    /// `transfer_size` bytes for `file` (an OUT endpoint opened with
+    /// [`crate::ffs::open_ep`]). Nothing is submitted yet; call
+    /// [`BulkReader::submit`] (with a blocking file it waits until the host
+    /// enables the endpoint) or just [`BulkReader::next`].
     pub fn new(file: File, queued: usize, transfer_size: usize) -> io::Result<Self> {
         if queued == 0 || transfer_size == 0 {
             return Err(io::Error::new(io::ErrorKind::InvalidInput, "queued and transfer_size must be positive"));

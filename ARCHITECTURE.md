@@ -53,7 +53,7 @@ pub fn descriptors_blob(fs: &[Descriptor], hs: &[Descriptor], ss: &[Descriptor],
 pub fn strings_blob(lang: u16, strings: &[&str]) -> Result<Vec<u8>, InvalidStrings>;
 pub struct ControlRequest { pub request_type: u8, pub request: u8, pub value: u16, pub index: u16, pub length: u16 }
 impl ControlRequest { from_bytes, to_bytes, is_in, is_device_recipient, is_interface_recipient,
-    is_endpoint_recipient, is_standard, is_class, is_vendor, is_get_descriptor }
+    is_standard, is_class, is_vendor, is_get_descriptor }
 pub enum Event { Bind, Unbind, Enable, Disable, Setup(ControlRequest), Suspend, Resume, Unknown(u8) }
 
 // ffs: ep0 and endpoint files
@@ -142,8 +142,9 @@ Behaviour the daemon relies on:
 - FunctionFS on Linux 6.18 (checked on the Pi): `io_submit` on an endpoint the
   host has not enabled waits in the kernel until it is enabled (a signal ends
   the wait, the reads then complete with `EINTR`). Errors arrive as
-  completions, never from `io_submit`. Use a blocking ep1: a non-blocking one
-  completes every read at once with `EAGAIN`.
+  completions, never from `io_submit`. The daemon opens ep1 non-blocking and
+  queues reads only while the function is enabled: a read on a disabled endpoint
+  then completes at once with `EAGAIN` instead of waiting.
 - `Ep0::process` answers a SETUP the handler left unanswered with a ZLP (IN),
   the status stage (OUT with `wLength` 0) or a stall (OUT with a data stage,
   USB 2.0 9.2.7); an `Err` before any ep0 I/O stalls it; an

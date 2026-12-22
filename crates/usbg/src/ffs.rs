@@ -317,7 +317,7 @@ pub enum Direction {
 
 /// Opens `<mount>/ep<n>`. With `nonblocking`, I/O on an endpoint the host has
 /// not enabled fails with `EAGAIN` (AIO reads complete with it) instead of
-/// waiting for the enable; the AIO receive loop wants a blocking file.
+/// waiting for the enable; the AIO receive loop wants that (see [`crate::aio`]).
 pub fn open_ep(mount: &Path, n: u8, dir: Direction, nonblocking: bool) -> io::Result<File> {
     let path = mount.join(format!("ep{n}"));
     let mut o = OpenOptions::new();
