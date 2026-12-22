@@ -2,14 +2,18 @@
 //! behaviors shared by the views.
 
 use std::cell::{Cell, RefCell};
-use std::future::Future;
+use std::future::{Future, poll_fn};
+use std::pin::pin;
 use std::rc::Rc;
+use std::task::Poll;
 
 use js_sys::{Function, Promise, Reflect};
 use wasm_bindgen::JsCast;
 use wasm_bindgen::prelude::*;
 use wasm_bindgen_futures::JsFuture;
 use web_sys::{AddEventListenerOptions, Document, Element, Event, EventTarget, HtmlButtonElement, HtmlElement, Node, TouchEvent, Window};
+
+use crate::input_queue::LocalFuture;
 
 pub fn window() -> Window {
     web_sys::window().expect("no window")
@@ -126,6 +130,16 @@ pub async fn sleep(ms: i32) {
         window().set_timeout_with_callback_and_timeout_and_arguments_0(&resolve, ms).expect("setTimeout");
     });
     let _ = JsFuture::from(promise).await;
+}
+
+/// Waits for `work`, at most `ms`; whether it ended.
+pub async fn ends_within(work: &mut LocalFuture<()>, ms: i32) -> bool {
+    let mut timeout = pin!(sleep(ms));
+    poll_fn(|cx| match work.as_mut().poll(cx) {
+        Poll::Ready(()) => Poll::Ready(true),
+        Poll::Pending => timeout.as_mut().poll(cx).map(|()| false),
+    })
+    .await
 }
 
 /// `performance.now()`.

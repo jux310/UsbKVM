@@ -335,6 +335,15 @@ pub fn key_events(is_mac: bool, meta: bool, scan_code: u8, is_down: bool, presse
     events
 }
 
+/// Whether `events` leave other modifiers held than those in `pressed` (a chord that presses and
+/// releases its own does not).
+pub fn changes_modifiers(events: &[KeyEvent], pressed: &BTreeSet<u8>) -> bool {
+    MODIFIER_USAGES.iter().any(|&usage| {
+        let last = events.iter().rev().find(|event| event.scan_code == usage);
+        last.is_some_and(|event| event.is_down != pressed.contains(&usage))
+    })
+}
+
 /// Releases `keys`, some or all of the `held` ones. Alt or Win released alone opens the menu
 /// bar or Start; a Ctrl tap first prevents it.
 pub fn release_keys(keys: &BTreeSet<u8>, held: &BTreeSet<u8>) -> Vec<KeyEvent> {
@@ -549,6 +558,19 @@ mod tests {
         assert_eq!(release(&[226], &[226, 228]), [(226, false)]);
         assert_eq!(release(&[4, 225], &[4, 225]), [(4, false), (225, false)]);
         assert!(release(&[], &[]).is_empty());
+    }
+
+    #[test]
+    fn only_a_modifier_left_held_or_released_counts_as_a_change() {
+        let changes = |sequence: &str, pressed: &[u8]| {
+            let pressed = pressed.iter().copied().collect();
+            changes_modifiers(&sequence_events(sequence, &pressed, None).unwrap(), &pressed)
+        };
+        assert!(changes("ControlLeft:toggle", &[]));
+        assert!(changes("ControlLeft:toggle", &[4, 224]));
+        assert!(!changes("ControlLeft:down", &[224]));
+        assert!(!changes("ControlLeft+AltLeft+Delete", &[]));
+        assert!(!changes("KeyA:down", &[225]));
     }
 
     #[test]

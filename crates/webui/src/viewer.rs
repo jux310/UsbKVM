@@ -22,7 +22,7 @@ use crate::dom::{
     query_all, set_timeout, sleep, spawn, targets, toggle_class, window,
 };
 use crate::http::{Req, Res, fetch};
-use crate::input_queue::{Hooks as InputHooks, InputQueue};
+use crate::input_queue::{Hooks as InputHooks, Input, InputQueue};
 use crate::keys::{self, KeyboardLayout, MODIFIER_USAGES};
 use crate::notice;
 use crate::overlay::{self, on_screen_size_changed};
@@ -130,6 +130,10 @@ struct App {
     mouse: Rc<InputQueue<PointerEventItem>>,
     phone_field: RefCell<phone_keyboard::Field>,
     phone_composing: Cell<bool>,
+    /// Events that press or release a modifier (Ctrl, Shift, Alt, Win), and clicks and wheel
+    /// notches, that did not reach the host yet: neither overtakes the other.
+    modifiers_on_the_way: Cell<u32>,
+    clicks_on_the_way: Cell<u32>,
     /// Caps Lock is on at the remote computer.
     caps_lock: Cell<bool>,
     /// Modifiers released on the remote computer for a paste: their key-up is not sent again.
@@ -231,6 +235,8 @@ impl App {
             }),
             phone_field: RefCell::default(),
             phone_composing: Cell::new(false),
+            modifiers_on_the_way: Cell::new(0),
+            clicks_on_the_way: Cell::new(0),
             caps_lock: Cell::new(false),
             released_for_paste: RefCell::new(HashSet::new()),
             paste_requested_at: Cell::new(0.0),
@@ -419,10 +425,7 @@ fn on_keyboard_key(event: &KeyboardEvent, is_down: bool) {
             debug(|| format!("{} {}", if is_down { "charinput:keydown" } else { "charinput:keyup" }, key_event_description(event)));
             return;
         }
-        // The key may move the remote cursor away from the word in the field.
-        if !a.phone_composing.get() {
-            clear_phone_field();
-        }
+        leave_phone_word();
     }
 
     event.prevent_default();
@@ -438,7 +441,7 @@ fn on_keyboard_key(event: &KeyboardEvent, is_down: bool) {
         let name = if event.code().is_empty() { event.key() } else { event.code() };
         console_warn(&format!("Key '{name}' has no scan code defined"));
     } else {
-        spawn(send_keys_with_update(keys::key_events(a.is_mac, event.meta_key(), scan_code, is_down, &pressed)));
+        spawn(send_pressed_keys(keys::key_events(a.is_mac, event.meta_key(), scan_code, is_down, &pressed)));
     }
 }
 
@@ -451,6 +454,33 @@ fn clear_phone_field() {
     }
     let end = phone_keyboard::EMPTY.encode_utf16().count() as u32;
     let _ = field.set_selection_range(end, end);
+}
+
+fn phone_keyboard_open() -> bool {
+    document().active_element().is_some_and(|e| e == **app().phone_keyboard)
+}
+
+/// A click or a key may move the remote cursor away from the word in the field, which can then
+/// not be corrected. The field is emptied, unless the keyboard is composing the word in it.
+fn leave_phone_word() {
+    if !phone_keyboard_open() {
+        return;
+    }
+    if app().phone_composing.get() {
+        app().phone_field.borrow_mut().settle();
+    } else {
+        clear_phone_field();
+    }
+}
+
+/// `codes` as key events, for the state of Caps Lock at the remote computer. While a modifier
+/// is held they are a shortcut, which the Shift that undoes Caps Lock would change.
+fn typed_events(codes: Vec<Vec<u8>>, layout: &str, modifier_held: bool) -> Vec<KeyEvent> {
+    keys::codes_to_events(&keys::for_caps_lock(codes, layout, app().caps_lock.get() && !modifier_held))
+}
+
+fn modifier_held() -> bool {
+    app().keyboard.pressed().iter().any(|usage| MODIFIER_USAGES.contains(usage))
 }
 
 /// Repeats on the remote computer what the phone keyboard changed in its field.
@@ -487,8 +517,7 @@ fn on_phone_input() {
         notice::show(&format!("The remote layout cannot type {}", edit.unsupported));
     }
     if !edit.codes.is_empty() {
-        let codes = keys::for_caps_lock(edit.codes, &id, a.caps_lock.get());
-        spawn(send_keys_with_update(keys::codes_to_events(&codes)));
+        spawn(send_keys_with_update(typed_events(edit.codes, &id, modifier_held())));
     }
     if !a.phone_composing.get() && a.phone_field.borrow().between_words() {
         clear_phone_field();
@@ -516,7 +545,7 @@ async fn type_text(text: &str, release_held: bool) -> bool {
     let text: Vec<u16> = text.replace("\r\n", "\n").replace('\r', "\n").encode_utf16().collect();
     let mut unsupported = Vec::new();
     let codes = keys::hid_codes_from_text(&text, &layout, &mut unsupported);
-    let typed = keys::codes_to_events(&keys::for_caps_lock(codes, &id, a.caps_lock.get()));
+    let typed = typed_events(codes, &id, !release_held && modifier_held());
     if !unsupported.is_empty() {
         notice::show(&format!("Nothing sent: the remote layout cannot type {}", keys::characters_at(&text, &unsupported)));
         return false;
@@ -604,6 +633,38 @@ fn send_keys_with_update(events: Vec<KeyEvent>) -> impl std::future::Future<Outp
     }
 }
 
+/// Counts something on its way while it lives.
+struct OnTheWay(&'static Cell<u32>);
+
+impl OnTheWay {
+    fn new(count: &'static Cell<u32>) -> Self {
+        count.set(count.get() + 1);
+        Self(count)
+    }
+}
+
+impl Drop for OnTheWay {
+    fn drop(&mut self) {
+        self.0.set(self.0.get() - 1);
+    }
+}
+
+/// Sends keys the user pressed or released. A modifier changes what a click does, so the clicks
+/// made before it reach the host first ([`send_pointer`] does the same the other way round).
+fn send_pressed_keys(events: Vec<KeyEvent>) -> impl std::future::Future<Output = ()> {
+    let a = app();
+    let changes_modifiers = keys::changes_modifiers(&events, &a.keyboard.pressed());
+    if changes_modifiers && a.clicks_on_the_way.get() > 0 {
+        a.keyboard.wait_for(&a.mouse);
+    }
+    let on_the_way = changes_modifiers.then(|| OnTheWay::new(&a.modifiers_on_the_way));
+    let sent = send_keys_with_update(events);
+    async move {
+        sent.await;
+        drop(on_the_way);
+    }
+}
+
 fn update_key_buttons() {
     let a = app();
     let down = a.keyboard.held();
@@ -676,7 +737,18 @@ fn absolute_position() -> (Option<i16>, Option<i16>) {
 }
 
 /// Sends pointer events, reporting failures (once per message) instead of dropping them silently.
+/// A click with Ctrl held waits until the Ctrl is there, and one made after it was released waits
+/// for the release.
 async fn send_pointer(events: Vec<PointerEventItem>) {
+    let a = app();
+    let clicks = events.iter().any(|event| event.wheel.is_some() || !event.changes().is_empty());
+    if clicks && a.modifiers_on_the_way.get() > 0 {
+        a.mouse.wait_for(&a.keyboard);
+    }
+    let _on_the_way = clicks.then(|| OnTheWay::new(&a.clicks_on_the_way));
+    if events.iter().flat_map(Input::changes).any(|(_, is_down)| is_down) {
+        leave_phone_word();
+    }
     if let Err(e) = app().mouse.send(events).await {
         notice::show(&format!("Mouse input failed: {e}"));
     }
@@ -1212,7 +1284,10 @@ fn init() {
                 }
                 let events = keys::sequence_events(&vkey, &a.keyboard.held(), Some(20));
                 match events {
-                    Ok(events) => send_keys_with_update(events).await,
+                    Ok(events) => {
+                        leave_phone_word();
+                        send_pressed_keys(events).await;
+                    }
                     Err(e) => console_error(&e),
                 }
             }
@@ -1225,8 +1300,7 @@ fn init() {
         if !a.keyboard_usable() {
             return;
         }
-        let open = document().active_element().is_some_and(|e| e == **a.phone_keyboard);
-        let _ = if open { a.screen_canvas.focus() } else { a.phone_keyboard.focus() };
+        let _ = if phone_keyboard_open() { a.screen_canvas.focus() } else { a.phone_keyboard.focus() };
     };
     // A key of the panel does not take the focus from the screen, which would close the keyboard.
     for button in a.virtual_keys.iter().map(|(button, _)| button).chain([&a.soft_keyboard_button]) {
