@@ -134,6 +134,8 @@ struct App {
     /// notches, that did not reach the host yet: neither overtakes the other.
     modifiers_on_the_way: Cell<u32>,
     clicks_on_the_way: Cell<u32>,
+    /// Texts being typed: while one goes on, the page is in use.
+    texts_on_the_way: Cell<u32>,
     /// Caps Lock is on at the remote computer.
     caps_lock: Cell<bool>,
     /// Modifiers released on the remote computer for a paste: their key-up is not sent again.
@@ -220,7 +222,16 @@ impl App {
             }),
             wake_lock: RefCell::new(None),
             keyboard: InputQueue::new(InputHooks {
-                post: Box::new(|events, outlives_page| Box::pin(api::send_keyboard(events, outlives_page))),
+                post: Box::new(|events, outlives_page| {
+                    Box::pin(async move {
+                        api::send_keyboard(events, outlives_page).await?;
+                        // Only what arrived counts: a request that hangs does not keep the page open.
+                        if app().texts_on_the_way.get() > 0 && !crate::lock::is_locked() {
+                            crate::idle::record_input();
+                        }
+                        Ok(())
+                    })
+                }),
                 spawn: Box::new(spawn),
                 sleep: Box::new(|ms| Box::pin(sleep(ms))),
                 merge: Box::new(|_, _, _| false),
@@ -237,6 +248,7 @@ impl App {
             phone_composing: Cell::new(false),
             modifiers_on_the_way: Cell::new(0),
             clicks_on_the_way: Cell::new(0),
+            texts_on_the_way: Cell::new(0),
             caps_lock: Cell::new(false),
             released_for_paste: RefCell::new(HashSet::new()),
             paste_requested_at: Cell::new(0.0),
@@ -483,8 +495,9 @@ fn modifier_held() -> bool {
     app().keyboard.pressed().iter().any(|usage| MODIFIER_USAGES.contains(usage))
 }
 
-/// Repeats on the remote computer what the phone keyboard changed in its field.
-fn on_phone_input() {
+/// Repeats on the remote computer what the phone keyboard changed in its field; `committed` when
+/// it just ended the word it was composing.
+fn on_phone_input(committed: bool) {
     let a = app();
     if !a.keyboard_usable() {
         clear_phone_field();
@@ -500,7 +513,7 @@ fn on_phone_input() {
         // The field keeps what is typed until the layout arrives.
         spawn(async move {
             match load_layout(&id).await {
-                Ok(_) => on_phone_input(),
+                Ok(_) => on_phone_input(committed),
                 Err(e) => {
                     clear_phone_field();
                     notice::show(&format!("Could not load the keyboard layout: {e}"));
@@ -511,7 +524,7 @@ fn on_phone_input() {
     };
 
     let value = a.phone_keyboard.value();
-    let edit = a.phone_field.borrow_mut().edit(&value, &layout);
+    let edit = a.phone_field.borrow_mut().edit(&value, &layout, committed);
     debug(|| format!("charinput value={value:?} scanCodes={:?}", edit.codes));
     if !edit.unsupported.is_empty() {
         notice::show(&format!("The remote layout cannot type {}", edit.unsupported));
@@ -553,15 +566,17 @@ async fn type_text(text: &str, release_held: bool) -> bool {
         return false;
     }
 
-    let mut events = Vec::new();
     if release_held {
         let held = a.keyboard.held();
         let modifiers: BTreeSet<u8> = held.iter().copied().filter(|usage| MODIFIER_USAGES.contains(usage)).collect();
-        events.extend(keys::release_keys(&modifiers, &held));
+        let release = keys::release_keys(&modifiers, &held);
+        let released = in_order_with_clicks(!modifiers.is_empty(), move || a.keyboard.send(release));
+        // When it fails, so does the text behind it, which says so.
+        spawn(async move { drop(released.await) });
         a.released_for_paste.borrow_mut().extend(modifiers);
     }
-    events.extend(typed);
-    send_keys_with_update(events).await;
+    let _on_the_way = OnTheWay::new(&a.texts_on_the_way);
+    send_keys_with_update(typed).await;
     true
 }
 
@@ -623,7 +638,7 @@ async fn load_layout(id: &str) -> Res<Rc<KeyboardLayout>> {
 
 /// Sends `events`, marking the pressed keys on the panel at once and unmarking the released
 /// ones when they reached the host.
-fn send_keys_with_update(events: Vec<KeyEvent>) -> impl std::future::Future<Output = ()> {
+fn send_keys_with_update(events: Vec<KeyEvent>) -> impl Future<Output = ()> {
     let sent = app().keyboard.send(events);
     update_key_buttons();
     async move {
@@ -649,20 +664,26 @@ impl Drop for OnTheWay {
     }
 }
 
-/// Sends keys the user pressed or released. A modifier changes what a click does, so the clicks
-/// made before it reach the host first ([`send_pointer`] does the same the other way round).
-fn send_pressed_keys(events: Vec<KeyEvent>) -> impl std::future::Future<Output = ()> {
+/// Queues keys with `send`. A modifier changes what a click does, so when they change one, the
+/// clicks made before reach the host first ([`send_pointer`] does the same the other way round).
+fn in_order_with_clicks<F: Future>(changes_modifiers: bool, send: impl FnOnce() -> F) -> impl Future<Output = F::Output> {
     let a = app();
-    let changes_modifiers = keys::changes_modifiers(&events, &a.keyboard.pressed());
     if changes_modifiers && a.clicks_on_the_way.get() > 0 {
         a.keyboard.wait_for(&a.mouse);
     }
     let on_the_way = changes_modifiers.then(|| OnTheWay::new(&a.modifiers_on_the_way));
-    let sent = send_keys_with_update(events);
+    let sent = send();
     async move {
-        sent.await;
+        let result = sent.await;
         drop(on_the_way);
+        result
     }
+}
+
+/// Sends keys the user pressed or released.
+fn send_pressed_keys(events: Vec<KeyEvent>) -> impl Future<Output = ()> {
+    let changes_modifiers = keys::changes_modifiers(&events, &app().keyboard.pressed());
+    in_order_with_clicks(changes_modifiers, || send_keys_with_update(events))
 }
 
 fn update_key_buttons() {
@@ -939,7 +960,10 @@ async fn on_change_pointer_type() {
 }
 
 async fn release_all_input() {
-    let (keys, buttons) = (app().keyboard.release_all(), release_buttons());
+    let a = app();
+    let modifier_held = a.keyboard.held().iter().any(|usage| MODIFIER_USAGES.contains(usage));
+    let keys = in_order_with_clicks(modifier_held, || a.keyboard.release_all());
+    let buttons = release_buttons();
     if let Err(e) = keys.await {
         notice::show(&format!("Could not release the keys: {e}"));
     }
@@ -947,7 +971,7 @@ async fn release_all_input() {
 }
 
 /// Sends the release of every mouse button held at once, and waits for it.
-fn release_buttons() -> impl std::future::Future<Output = ()> {
+fn release_buttons() -> impl Future<Output = ()> {
     let a = app();
     a.pointer_down.borrow_mut().clear();
     let released = a.mouse.release_all();
@@ -1447,12 +1471,25 @@ fn init_keyboard_listeners() {
 
     let field = &a.phone_keyboard;
     on(field, "focus", Opts::default(), |_: Event| clear_phone_field());
-    on(field, "input", Opts::default(), |_: Event| on_phone_input());
+    on(field, "input", Opts::default(), |_: Event| {
+        let a = app();
+        if a.phone_composing.get() && a.phone_field.borrow().cuts_settled(&a.phone_keyboard.value()) {
+            // A Backspace, or a correction that ends the word: then compositionend comes right
+            // after, and types it.
+            set_timeout(0, || {
+                if app().phone_composing.get() {
+                    on_phone_input(false);
+                }
+            });
+        } else {
+            on_phone_input(false);
+        }
+    });
     on(field, "compositionstart", Opts::default(), |_: Event| app().phone_composing.set(true));
     on(field, "compositionend", Opts::default(), |_: Event| {
         app().phone_composing.set(false);
         // Browsers differ in whether the last input event comes before or after this one.
-        set_timeout(0, on_phone_input);
+        set_timeout(0, || on_phone_input(true));
     });
 }
 

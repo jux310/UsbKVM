@@ -70,6 +70,8 @@ const CASES: &[Case] = &[
     Case { name: "layout that failed to load", phone: false, platform: "Win32", check: layout_retry },
     Case { name: "text with Caps Lock on", phone: false, platform: "Win32", check: text_with_caps_lock },
     Case { name: "clicks around Ctrl", phone: false, platform: "Win32", check: clicks_around_ctrl },
+    Case { name: "clicks before a paste or another window", phone: false, platform: "MacIntel", check: clicks_before_modifiers_go },
+    Case { name: "idle lock during a long text", phone: false, platform: "Win32", check: idle_lock_during_text },
     Case { name: "reload with a second press on its way", phone: false, platform: "Win32", check: reload_with_second_press },
     Case { name: "idle lock while a mouse move hangs", phone: false, platform: "Win32", check: idle_lock_with_hung_move },
     Case { name: LOCK_WITH_PASSWORD, phone: false, platform: "Win32", check: idle_lock_with_hung_key },
@@ -372,13 +374,66 @@ fn clicks_around_ctrl(v: &Viewer) -> Result<(), String> {
     v.key("keyUp", "ControlLeft", "Control", 0)?;
     click()?;
     v.go_on()?;
-    let expected = json!(["4 true", "224 true", "left true", "left false", "224 false", "left true", "left false"]);
-    let all_sent = v.page.wait_for(&format!("sentInput.length >= {}", expected.as_array().map_or(0, Vec::len)), DEADLINE);
+    expect_sent(v, &["4 true", "224 true", "left true", "left false", "224 false", "left true", "left false"])
+}
+
+/// Whether the page asked to send exactly these events, in this order.
+fn expect_sent(v: &Viewer, expected: &[&str]) -> Result<(), String> {
+    let all_sent = v.page.wait_for(&format!("sentInput.length >= {}", expected.len()), DEADLINE);
     let sent = v.page.evaluate("sentInput")?;
-    if sent != expected {
-        return Err(format!("the page sent {sent}, not {expected}"));
+    if sent != json!(expected) {
+        return Err(format!("the page sent {sent}, not {}", json!(expected)));
     }
     all_sent
+}
+
+fn clicks_before_modifiers_go(v: &Viewer) -> Result<(), String> {
+    let (x, y) = v.center("screen-canvas")?;
+    // The move's request is slow, so the click waits behind it.
+    let move_and_click = || {
+        v.hold_requests()?;
+        v.page.evaluate("sentInput.length = 0")?;
+        v.mouse("mouseMoved", x, y, false)?;
+        v.mouse("mousePressed", x, y, true)?;
+        v.mouse("mouseReleased", x, y, false)
+    };
+    v.page.evaluate("Object.defineProperty(navigator, 'clipboard', {value: {readText: async () => { window.clipboardRead = true; return 'b'; }}})")?;
+    v.hold_key("MetaLeft", "Meta", 227, META)?;
+    move_and_click()?;
+    v.key("rawKeyDown", "KeyV", "v", META)?;
+    v.page.wait_for("window.clipboardRead", DEADLINE)?;
+    v.wait_page(0)?;
+    v.go_on()?;
+    // Win alone would open Start: a Ctrl tap first.
+    expect_sent(v, &["left undefined", "left true", "left false", "224 true", "224 false", "227 false", "5 true", "5 false"])?;
+    v.key("keyUp", "MetaLeft", "Meta", 0)?;
+    v.expect_keys(&[(224, true), (224, false), (227, false), (5, true), (5, false)])?;
+
+    v.page.evaluate("answeredInput = 0")?;
+    v.hold_key("ControlLeft", "Control", 224, CTRL)?;
+    move_and_click()?;
+    v.leave_window()?;
+    v.go_on()?;
+    // The button is released once more: the page cannot know yet that the host has the first.
+    expect_sent(v, &["left undefined", "left true", "left false", "left false", "224 false"])
+}
+
+fn idle_lock_during_text(v: &Viewer) -> Result<(), String> {
+    // Six requests of a second each: more than the idle time and the wait before the lock.
+    v.page.evaluate(
+        "(() => { const real = window.fetch; window.answered = 0; window.fetch = async (url, init) => { \
+         if (url === '/kvm/keyboard') await new Promise(done => setTimeout(done, 1000)); \
+         const response = await real(url, init); \
+         if (url === '/kvm/keyboard') answered++; \
+         return response; }; })()",
+    )?;
+    send_text(v, &"a".repeat(1200))?;
+    v.page.evaluate(LOCK_SOON)?;
+    v.page.wait_for("document.body.dataset.locked === '1'", 2 * DEADLINE)?;
+    if v.page.evaluate("answered")? != 6 {
+        return Err("the page locked in the middle of a text".into());
+    }
+    Ok(())
 }
 
 fn reload_with_second_press(v: &Viewer) -> Result<(), String> {
@@ -518,7 +573,22 @@ fn phone_correction(v: &Viewer) -> Result<(), String> {
     v.expect_keys(&[(227, true), (227, false)])?;
     v.compose("the")?;
     v.compose("thex")?;
-    v.expect_keys(&[(27, true), (27, false)])
+    v.expect_keys(&[(27, true), (27, false)])?;
+
+    // Backspace deletes at the new place, a correction that shortens the word does not.
+    v.insert_text("thex ")?;
+    v.expect_keys(&[(44, true), (44, false)])?;
+    v.compose("tee")?;
+    v.expect_keys(&[(23, true), (23, false), (8, true), (8, false), (8, true), (8, false)])?;
+    v.tap("screen-canvas")?;
+    v.expect_mouse(&[json!({"left": true}), json!({"left": false})])?;
+    v.compose("te")?;
+    v.expect_keys(&[(42, true), (42, false)])?;
+    v.tap("screen-canvas")?;
+    v.expect_mouse(&[json!({"left": true}), json!({"left": false})])?;
+    v.insert_text("t")?;
+    v.insert_text(" ")?;
+    v.expect_keys(&[(44, true), (44, false)])
 }
 
 fn three_finger_tap(v: &Viewer) -> Result<(), String> {

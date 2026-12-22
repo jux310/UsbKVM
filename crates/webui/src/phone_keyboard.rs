@@ -32,7 +32,8 @@ impl Default for Field {
 impl Field {
     /// The field now holds `value`: Backspace for each character gone, then the new ones. A
     /// correction of what [`settle`](Self::settle) left behind types only what ends the word.
-    pub fn edit(&mut self, value: &str, layout: &KeyboardLayout) -> Edit {
+    /// `committed`: with this edit the keyboard ended the word it was composing.
+    pub fn edit(&mut self, value: &str, layout: &KeyboardLayout, committed: bool) -> Edit {
         let value: Vec<u16> = value.encode_utf16().collect();
         let mut missing = Vec::new();
         keys::hid_codes_from_text(&value, layout, &mut missing);
@@ -41,8 +42,10 @@ impl Field {
         let typed: Vec<u16> = value.iter().enumerate().filter(|(i, _)| !missing.contains(i)).map(|(_, unit)| *unit).collect();
 
         let same = self.typed.iter().zip(&typed).take_while(|(a, b)| a == b).count();
-        let (gone, new) = if same >= self.settled || same == typed.len() {
-            // A text cut short is the work of Backspace, which deletes wherever the cursor is now.
+        // A text cut short is the work of Backspace, which deletes wherever the cursor is now,
+        // unless the keyboard ended a word like that ("andd" corrected to "and").
+        let backspace = same == typed.len() && !(committed && end_of_word(&typed) == same);
+        let (gone, new) = if same >= self.settled || backspace {
             (self.typed.len() - same, &typed[same..])
         } else {
             let end = end_of_word(&typed);
@@ -61,6 +64,12 @@ impl Field {
     /// as it is, whatever the keyboard makes of it later.
     pub fn settle(&mut self) {
         self.settled = self.typed.len();
+    }
+
+    /// Whether `value` is what [`settle`](Self::settle) left behind, cut short.
+    pub fn cuts_settled(&self, value: &str) -> bool {
+        let value: Vec<u16> = value.encode_utf16().collect();
+        value.len() < self.settled && self.typed.starts_with(&value)
     }
 
     /// No word is in progress, so the field can be emptied. Until then the keyboard may still
@@ -85,7 +94,7 @@ mod tests {
 
     /// What an edit does on the remote computer: letters, `<` for Backspace, `\n` for Enter.
     fn keys_of(field: &mut Field, value: &str) -> String {
-        let edit = field.edit(&format!("{EMPTY}{value}"), &us());
+        let edit = field.edit(&format!("{EMPTY}{value}"), &us(), false);
         assert_eq!(edit.unsupported, "");
         text_of(&edit)
     }
@@ -153,19 +162,37 @@ mod tests {
     }
 
     #[test]
+    fn a_word_the_cursor_left_is_not_corrected_by_cutting_it_short() {
+        let andd = || {
+            let mut field = Field::default();
+            keys_of(&mut field, "andd");
+            field.settle();
+            field
+        };
+        let mut field = andd();
+        assert!(field.cuts_settled(&format!("{EMPTY}and")));
+        assert!(!field.cuts_settled(&format!("{EMPTY}and ")) && !field.cuts_settled(&format!("{EMPTY}andd")));
+        assert_eq!(text_of(&field.edit(&format!("{EMPTY}and"), &us(), true)), "");
+        assert_eq!(keys_of(&mut field, "and "), " ");
+        // Backspace, also when it deletes the whole word, which ends it too.
+        assert_eq!(keys_of(&mut andd(), "and"), "<");
+        assert_eq!(text_of(&andd().edit(EMPTY, &us(), true)), "<<<<");
+    }
+
+    #[test]
     fn backspace_works_in_the_empty_field() {
         let mut field = Field::default();
         assert!(field.between_words());
-        assert_eq!(text_of(&field.edit("\u{a0}", &us())), BACK);
+        assert_eq!(text_of(&field.edit("\u{a0}", &us(), false)), BACK);
         assert!(field.between_words());
-        assert_eq!(text_of(&field.edit("", &us())), BACK);
+        assert_eq!(text_of(&field.edit("", &us(), false)), BACK);
         assert!(field.between_words());
     }
 
     #[test]
     fn what_the_layout_lacks_is_reported_and_never_deleted() {
         let mut field = Field::default();
-        let edit = field.edit(&format!("{EMPTY}a\u{1F600}b"), &us());
+        let edit = field.edit(&format!("{EMPTY}a\u{1F600}b"), &us(), false);
         assert_eq!((text_of(&edit).as_str(), edit.unsupported.as_str()), ("ab", "\u{1F600}"));
         // Only the b and the a existed on the remote computer.
         assert_eq!(keys_of(&mut field, ""), "<<");

@@ -192,9 +192,15 @@ impl<E: Input> InputQueue<E> {
         let mut failed = false;
         loop {
             let Some((sent, events)) = request.take() else {
-                let Some(wait) = self.due_wait() else { break };
-                wait.await;
+                let wait = self.due_wait();
+                let waited = wait.is_some();
+                if let Some(wait) = wait {
+                    wait.await;
+                }
                 request = self.next_request();
+                if request.is_none() && !waited {
+                    break;
+                }
                 continue;
             };
             let result = sent.await;
@@ -220,7 +226,15 @@ impl<E: Input> InputQueue<E> {
             }
             request = self.next_request();
         }
-        self.state.borrow_mut().sending = false;
+        // Nothing is queued, but someone may have come to wait after `forget`.
+        let settled = {
+            let mut state = self.state.borrow_mut();
+            state.sending = false;
+            std::mem::take(&mut state.waiters)
+        };
+        for (_, done) in settled {
+            let _ = done.send(Ok(()));
+        }
         if failed {
             self.release_strays();
         }
@@ -558,6 +572,28 @@ mod tests {
         pool.run_until_stalled();
         assert_eq!(*order.borrow(), ["A", "Ctrl down", "Ctrl+click", "Ctrl up", "click"]);
         assert_eq!(key_server.requests(), [[down(4)], [down(224)], [up(224)]]);
+    }
+
+    #[test]
+    fn a_queue_that_forgets_while_it_waits_holds_up_nobody() {
+        let mut pool = LocalPool::new();
+        let (keys, _) = keyboard(&pool);
+        let (clicks, _) = mouse(&pool);
+        // Forgotten before the queue starts to send, and while it waits for the other one.
+        for started in [false, true] {
+            drop(keys.send(vec![down(4)]));
+            clicks.wait_for(&keys);
+            drop(clicks.send(vec![left(true)]));
+            if started {
+                pool.try_run_one();
+            }
+            clicks.forget();
+            keys.wait_for(&clicks);
+            assert_eq!(pool.run_until(keys.send(vec![up(4)])), Ok(()));
+            assert_eq!(pool.run_until(clicks.send(vec![left(true), left(false)])), Ok(()));
+            pool.run_until_stalled();
+            assert!(!keys.state.borrow().sending && !clicks.state.borrow().sending);
+        }
     }
 
     #[test]

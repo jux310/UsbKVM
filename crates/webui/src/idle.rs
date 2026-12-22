@@ -83,7 +83,8 @@ pub fn init(select: &HtmlSelectElement, before_lock: impl Fn() -> LocalFuture<()
     schedule();
 }
 
-fn record_input() {
+/// The page is in use: it got input, or still types a text.
+pub fn record_input() {
     let now = Date::now();
     LAST_INPUT.set(now);
     if now - SHARED_AT.get() >= SHARE_EVERY_MS {
