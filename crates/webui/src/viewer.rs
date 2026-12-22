@@ -18,8 +18,8 @@ use web_sys::{
 use crate::api;
 use crate::dom::{
     CAPTURE, CAPTURE_ACTIVE, Opts, await_if_promise, body, by_id, call_method, clear_timeout, close_drop, confirm, console_error, console_warn, debug,
-    document, error_message, error_name, has_touchscreen, ignore, init_drop, listener, lock_scroll_temporarily, media_matches, now, on, on_async_click,
-    on_touch_click, query_all, set_timeout, sleep, spawn, targets, toggle_class, window,
+    document, error_message, error_name, has_class, has_touchscreen, ignore, init_drop, listener, lock_scroll_temporarily, media_matches, now, on,
+    on_async_click, on_touch_click, query_all, set_timeout, sleep, spawn, targets, toggle_class, window,
 };
 use crate::http::{Req, Res, fetch};
 use crate::keys::{self, CONTROL_LEFT, KeyboardLayout, MODIFIER_USAGES};
@@ -1247,6 +1247,7 @@ fn init_settings_drawer() {
         on(&button, "click", Opts::default(), move |_: Event| {
             if drawer.show_modal().is_ok() {
                 let _ = drawer.append_child(&notices);
+                on_settings_section_shown();
             }
         });
     }
@@ -1277,7 +1278,14 @@ fn init_settings_drawer() {
                 set_attr(&button, "aria-current", selected.then_some("true"));
             }
             by_id::<HtmlElement>("settingsContent").set_scroll_top(0);
+            on_settings_section_shown();
         });
+    }
+}
+
+fn on_settings_section_shown() {
+    if !has_class(&by_id::<HtmlElement>("settings-network"), "hidden") {
+        pi_settings::on_network_opened();
     }
 }
 
