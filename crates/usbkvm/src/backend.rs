@@ -195,7 +195,9 @@ pub trait Usb: Send + Sync + 'static {
     /// Binds the gadget to the UDC (writes its name to the gadget's `UDC` file).
     fn bind(&self) -> io::Result<()>;
 
-    /// Writes `connect` or `disconnect` to the UDC's `soft_connect`.
+    /// Writes `connect` or `disconnect` to the UDC's `soft_connect`. A disconnect is noted
+    /// until the next connect or bind, so `usbkvm-recover` does not take it for a wedged
+    /// controller.
     fn soft_connect(&self, connect: bool) -> io::Result<()>;
 
     /// True while the host has the DisplayLink function enabled.

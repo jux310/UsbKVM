@@ -288,7 +288,7 @@ impl Restarter {
             return;
         }
         logger::error("Restarted in place, but the first transfer did not decode (the exec cut one)");
-        let udc = usb.udc.clone();
+        let (udc, detached) = (usb.udc.clone(), usb.detached.clone());
         REPLUG_PENDING.store(true, Ordering::SeqCst);
         let replug = std::thread::Builder::new().name("Re-plug".into()).spawn(move || {
             // A restart in place waits for the whole re-plug: the next process would not
@@ -301,6 +301,10 @@ impl Restarter {
                         "The device was re-plugged {} s ago, so it is not re-plugged again: the screen may show old parts until the host draws there",
                         ago.as_secs()
                     ));
+                    return Ok(());
+                }
+                if detached.exists() {
+                    logger::error("USB was disconnected meanwhile: the host redraws the screen when it is connected again");
                     return Ok(());
                 }
                 logger::error("Re-plugging the USB device so the host redraws the screen");

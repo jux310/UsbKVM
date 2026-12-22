@@ -325,7 +325,7 @@ pub trait Usb {                          // usbg
     fn udc_state(&self) -> io::Result<UdcState>;
     fn gadget_bound(&self) -> io::Result<bool>;
     fn bind(&self) -> io::Result<()>;
-    fn soft_connect(&self, connect: bool) -> io::Result<()>;
+    fn soft_connect(&self, connect: bool) -> io::Result<()>; // a disconnect is noted in /run/usbkvm.detached
     fn display_enabled(&self) -> bool;   // DisplayLink function enabled by the host
 }
 pub trait StatisticsSource { fn snapshot(&self) -> Statistics; } // statistics line counters, ns
@@ -464,8 +464,10 @@ service restart does not clear it; rebinding the dwc2 platform driver did once a
 oopsed the kernel the next time. `systemd/usbkvm-recover.timer` reboots the Pi (forced,
 without stopping services, which once hung on the wedged controller) after 30 s
 of "not attached" with a high-speed enumeration in the kernel log of the last 15 minutes (at most every 10 minutes;
-a Pi without a host is left alone). Windows has dropped the device by then, so it is a
-first plug, not a second re-plug. `systemd/usbkvm-watchdog.conf` arms the hardware
+a Pi without a host is left alone, and so is one whose service is stopped or whose USB was
+disconnected from the web UI, which `/run/usbkvm.detached` marks). Windows has dropped the device by then, so it is a
+first plug, not a second re-plug. `crates/usbkvm/tests/recover.rs` runs the unit's scripts on
+a temporary tree. `systemd/usbkvm-watchdog.conf` arms the hardware
 watchdog so a kernel hang resets the Pi.
 
 ## Video crate (`crates/video`)
