@@ -52,7 +52,9 @@ const WEB_ROOT: &str = "/usr/share/usbkvm";
 /// Where the uploads wait for the install, in the ssh user's home (`stage` in
 /// REMOTE_INSTALL).
 const STAGE: &str = ".usbkvm-deploy";
-const UNITS: [&str; 5] = ["usbkvm.service", "usbkvm-recover.service", "usbkvm-recover.timer", "usbkvm-cpufreq.service", "usbkvm-watchdog.conf"];
+/// The files of `systemd/` that `prepare-sd` and every binary deploy install.
+pub const UNITS: [&str; 6] =
+    ["usbkvm.service", "usbkvm-recover.service", "usbkvm-recover.timer", "usbkvm-cpufreq.service", "usbkvm-watchdog.conf", "usbkvm-sysctl.conf"];
 
 /// The Pi side's `api URL [curl options]`: calls the daemon on localhost with the password
 /// in curl's config on stdin, also off the command line. It follows the daemon's redirect to
@@ -199,6 +201,10 @@ sudo install -m755 "$stage"/usbkvm /usr/bin/usbkvm.new
 sudo mv /usr/bin/usbkvm.new /usr/bin/usbkvm
 sudo install -m644 "$stage"/usbkvm.service "$stage"/usbkvm-recover.service "$stage"/usbkvm-recover.timer "$stage"/usbkvm-cpufreq.service /etc/systemd/system/
 sudo install -D -m644 "$stage"/usbkvm-watchdog.conf /etc/systemd/system.conf.d/usbkvm-watchdog.conf
+sudo install -D -m644 "$stage"/usbkvm-sysctl.conf /etc/sysctl.d/99-usbkvm.conf
+# Its name before, which Raspberry Pi OS's 98-rpi.conf overrode.
+sudo rm -f /etc/sysctl.d/90-usbkvm.conf
+sudo sysctl -q -p /etc/sysctl.d/99-usbkvm.conf || true
 # This machine's extra daemon options (USBKVM_ARGS; on a rollback, the ones saved with that
 # build), or none.
 if [ -f "$stage"/local.conf ]; then

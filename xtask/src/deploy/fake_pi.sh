@@ -40,6 +40,7 @@ fake sudo <<'EOC'
 exec "$@"
 EOC
 fake journalctl < /dev/null
+fake sysctl < /dev/null
 # Waiting takes no time; what happens meanwhile is in /fake/while-waiting, once.
 fake sleep <<'EOC'
 [ ! -e /fake/while-waiting ] || { mv /fake/while-waiting /fake/waited; . /fake/waited; }

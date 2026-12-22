@@ -17,6 +17,7 @@ use std::io::Write;
 use std::path::Path;
 use std::process::{Command, Stdio};
 
+use crate::deploy::UNITS;
 use crate::{Res, repo};
 
 fn env(name: &str) -> Res<String> {
@@ -40,7 +41,7 @@ fn password_hash(password: &str) -> Res<String> {
     let output = openssl.wait_with_output().map_err(|e| format!("openssl: {e}"))?;
     let hash = String::from_utf8_lossy(&output.stdout).trim().to_owned();
     if !output.status.success() || !hash.starts_with("$6$") {
-        return Err("openssl passwd -6 failed".into());
+        return Err("openssl passwd -6 failed: it needs OpenSSL (on macOS `brew install openssl`; the system's LibreSSL has no -6)".into());
     }
     Ok(hash)
 }
@@ -89,42 +90,15 @@ fn write(path: &Path, content: &str) -> Res<()> {
     std::fs::write(path, content).map_err(|e| format!("{}: {e}", path.display()))
 }
 
-pub fn run(args: &[String]) -> Res<()> {
-    let [boot, binary] = args else {
-        return Err("usage: cargo xtask prepare-sd BOOTFS_DIR USBKVM_BINARY".into());
-    };
-    let (boot, binary) = (Path::new(boot), Path::new(binary));
-    let (user, password, pubkey_file) = (env("PI_USER")?, env("PI_PASSWORD")?, env("SSH_PUBKEY_FILE")?);
-    let hostname = env_or("PI_HOSTNAME", "usbkvm");
-    let country = env("WIFI_COUNTRY")?;
-    let timezone = env_or("PI_TIMEZONE", "Etc/UTC");
-    let dropin = match local_dropin()? {
+/// The cloud-init configuration of the first boot; `hash` is the login password's, `dropin`
+/// the content of [`LOCAL_DROPIN`].
+fn user_data(hostname: &str, timezone: &str, user: &str, hash: &str, pubkey: &str, country: &str, dropin: Option<&str>) -> String {
+    let dropin = match dropin {
         Some(conf) => format!("  - path: {LOCAL_DROPIN}\n    content: |\n{}", conf.lines().map(|l| format!("      {l}\n")).collect::<String>()),
         None => String::new(),
     };
-
-    if !boot.join("config.txt").is_file() || !boot.join("meta-data").is_file() {
-        return Err(format!("{} does not look like a Raspberry Pi OS boot partition with cloud-init", boot.display()));
-    }
-    let hash = password_hash(&password)?;
-    let pubkey = std::fs::read_to_string(&pubkey_file).map_err(|e| format!("{pubkey_file}: {e}"))?.trim_end_matches('\n').to_owned();
-
-    std::fs::copy(binary, boot.join("usbkvm")).map_err(|e| format!("{}: {e}", binary.display()))?;
-    for unit in ["usbkvm.service", "usbkvm-recover.service", "usbkvm-recover.timer", "usbkvm-cpufreq.service", "usbkvm-watchdog.conf"] {
-        std::fs::copy(repo().join("systemd").join(unit), boot.join(unit)).map_err(|e| format!("{unit}: {e}"))?;
-    }
-    write(&boot.join("ssh"), "")?;
-
-    let config = std::fs::read_to_string(boot.join("config.txt")).map_err(|e| format!("config.txt: {e}"))?;
-    write(&boot.join("config.txt"), &boot_config(&config))?;
-
-    let stamp = Command::new("date").arg("+%Y%m%d%H%M%S").output().map_err(|e| format!("date: {e}"))?;
-    write(&boot.join("meta-data"), &format!("dsmode: local\ninstance_id: {hostname}-{}\n", String::from_utf8_lossy(&stamp.stdout).trim()))?;
-
-    write(
-        &boot.join("user-data"),
-        &format!(
-            r#"#cloud-config
+    format!(
+        r#"#cloud-config
 hostname: {hostname}
 manage_etc_hosts: true
 timezone: {timezone}
@@ -141,10 +115,6 @@ users:
       - {}
 
 write_files:
-  - path: /etc/sysctl.d/90-usbkvm.conf
-    content: |
-      # Each USB read needs a 2 MB contiguous kernel buffer.
-      vm.min_free_kbytes = 32768
   - path: /etc/modules-load.d/usb-gadget.conf
     content: |
       libcomposite
@@ -153,7 +123,9 @@ runcmd:
   - [install, -m, "0755", /boot/firmware/usbkvm, /usr/bin/usbkvm]
   - [install, -m, "0644", /boot/firmware/usbkvm.service, /boot/firmware/usbkvm-recover.service, /boot/firmware/usbkvm-recover.timer, /boot/firmware/usbkvm-cpufreq.service, /etc/systemd/system/]
   - [install, -D, -m, "0644", /boot/firmware/usbkvm-watchdog.conf, /etc/systemd/system.conf.d/usbkvm-watchdog.conf]
-  - [rm, -f, /boot/firmware/usbkvm, /boot/firmware/usbkvm.service, /boot/firmware/usbkvm-recover.service, /boot/firmware/usbkvm-recover.timer, /boot/firmware/usbkvm-cpufreq.service, /boot/firmware/usbkvm-watchdog.conf]
+  - [install, -D, -m, "0644", /boot/firmware/usbkvm-sysctl.conf, /etc/sysctl.d/99-usbkvm.conf]
+  - [rm, -f, /boot/firmware/usbkvm, /boot/firmware/usbkvm.service, /boot/firmware/usbkvm-recover.service, /boot/firmware/usbkvm-recover.timer, /boot/firmware/usbkvm-cpufreq.service, /boot/firmware/usbkvm-watchdog.conf, /boot/firmware/usbkvm-sysctl.conf]
+  - [sysctl, -p, /etc/sysctl.d/99-usbkvm.conf]
   - [modprobe, libcomposite]
   - [systemctl, daemon-reexec]
   # Sets the regulatory domain and lifts the rfkill block Raspberry Pi OS keeps on the Wi-Fi
@@ -167,11 +139,42 @@ runcmd:
   # The login hash stays on the FAT boot partition otherwise.
   - [rm, -f, /boot/firmware/network-config, /boot/firmware/user-data, /boot/firmware/meta-data]
 "#,
-            yq(&hash),
-            yq(&pubkey),
-            yq(&country)
-        ),
-    )?;
+        yq(hash),
+        yq(pubkey),
+        yq(country)
+    )
+}
+
+pub fn run(args: &[String]) -> Res<()> {
+    let [boot, binary] = args else {
+        return Err("usage: cargo xtask prepare-sd BOOTFS_DIR USBKVM_BINARY".into());
+    };
+    let (boot, binary) = (Path::new(boot), Path::new(binary));
+    let (user, password, pubkey_file) = (env("PI_USER")?, env("PI_PASSWORD")?, env("SSH_PUBKEY_FILE")?);
+    let hostname = env_or("PI_HOSTNAME", "usbkvm");
+    let country = env("WIFI_COUNTRY")?;
+    let timezone = env_or("PI_TIMEZONE", "Etc/UTC");
+    let dropin = local_dropin()?;
+
+    if !boot.join("config.txt").is_file() || !boot.join("meta-data").is_file() {
+        return Err(format!("{} does not look like a Raspberry Pi OS boot partition with cloud-init", boot.display()));
+    }
+    let hash = password_hash(&password)?;
+    let pubkey = std::fs::read_to_string(&pubkey_file).map_err(|e| format!("{pubkey_file}: {e}"))?.trim_end_matches('\n').to_owned();
+
+    std::fs::copy(binary, boot.join("usbkvm")).map_err(|e| format!("{}: {e}", binary.display()))?;
+    for unit in UNITS {
+        std::fs::copy(repo().join("systemd").join(unit), boot.join(unit)).map_err(|e| format!("{unit}: {e}"))?;
+    }
+    write(&boot.join("ssh"), "")?;
+
+    let config = std::fs::read_to_string(boot.join("config.txt")).map_err(|e| format!("config.txt: {e}"))?;
+    write(&boot.join("config.txt"), &boot_config(&config))?;
+
+    let stamp = Command::new("date").arg("+%Y%m%d%H%M%S").output().map_err(|e| format!("date: {e}"))?;
+    write(&boot.join("meta-data"), &format!("dsmode: local\ninstance_id: {hostname}-{}\n", String::from_utf8_lossy(&stamp.stdout).trim()))?;
+
+    write(&boot.join("user-data"), &user_data(&hostname, &timezone, &user, &hash, &pubkey, &country, dropin.as_deref()))?;
 
     // macOS writes ._ files (extended attributes) next to each file on FAT.
     let _ = Command::new("dot_clean").arg("-m").arg(boot).stderr(Stdio::null()).status();
@@ -182,7 +185,7 @@ runcmd:
 
 #[cfg(test)]
 mod tests {
-    use super::boot_config;
+    use super::*;
 
     #[test]
     fn boot_config_turns_off_unused_parts_once() {
@@ -196,5 +199,25 @@ mod tests {
         // A Pi prepared before disable-bt only gets that line.
         let older = "dtparam=audio=off\n[all]\ndtoverlay=dwc2,dr_mode=peripheral\n";
         assert_eq!(boot_config(older), format!("{older}\n[all]\ndtoverlay=disable-bt\n"));
+    }
+
+    /// Every file copied to the boot partition is installed and removed from it, and what the
+    /// daemon needs is in place before it starts.
+    #[test]
+    fn first_boot_installs_every_file_before_the_service_starts() {
+        let user_data = user_data("usbkvm", "Etc/UTC", "pi", "$6$x", "ssh-ed25519 AAAA", "DE", None);
+        let line = |start: &str| user_data.lines().position(|l| l.trim_start().starts_with(start)).unwrap_or_else(|| panic!("no {start} in\n{user_data}"));
+        let (removed, started) = (line("- [rm, -f, /boot/firmware/usbkvm,"), line("- [systemctl, enable, --now, ssh, usbkvm,"));
+        for file in UNITS.into_iter().chain(["usbkvm"]) {
+            let path = format!("/boot/firmware/{file}");
+            let uses: Vec<usize> = (0..).zip(user_data.lines()).filter(|(_, l)| l.split([' ', ',', ']']).any(|word| word == path)).map(|(n, _)| n).collect();
+            assert!(matches!(uses[..], [install, remove] if install < removed && remove == removed), "{file}: lines {uses:?}");
+        }
+        // After Raspberry Pi OS's 98-rpi.conf, which sets the same key.
+        assert!(
+            line("- [install, -D, -m, \"0644\", /boot/firmware/usbkvm-sysctl.conf, /etc/sysctl.d/99-usbkvm.conf]")
+                < line("- [sysctl, -p, /etc/sysctl.d/99-usbkvm.conf]")
+        );
+        assert!(line("- [sysctl, -p, /etc/sysctl.d/99-usbkvm.conf]") < started);
     }
 }
