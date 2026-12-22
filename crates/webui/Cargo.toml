@@ -59,7 +59,6 @@ web-sys = { version = "0.3", features = [
     "HtmlTextAreaElement",
     "HtmlUListElement",
     "ImageBitmap",
-    "InputEvent",
     "KeyboardEvent",
     "Location",
     "MediaQueryList",

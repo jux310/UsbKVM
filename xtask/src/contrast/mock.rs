@@ -2,7 +2,8 @@
 //! one JPEG rect, and the state each view needs (USB, video, agents, password, the setup
 //! network) is switched between views. H.264 is off unless a check turns it on; the page
 //! itself then plays the server's side of WebRTC ([`H264_PEER`]). `/test/screen-streams`
-//! says how many screen streams are open.
+//! says how many screen streams are open. The input it gets is kept, and requests fail on
+//! demand.
 
 use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Read, Write};
@@ -37,6 +38,10 @@ pub struct Flags {
     streams_ended: AtomicUsize,
     /// Requests per path since the last `set`.
     requests: Mutex<HashMap<String, usize>>,
+    /// The bodies of the `/kvm/keyboard` and `/kvm/pointer` requests, with their paths.
+    input: Mutex<Vec<(String, Value)>>,
+    /// A path and how many of its next requests fail.
+    fail: Mutex<(String, u32)>,
 }
 
 #[derive(Clone, Default)]
@@ -60,6 +65,8 @@ impl State {
         self.0.first_refresh_fails.store(false, Ordering::SeqCst);
         self.0.queues.store(0, Ordering::SeqCst);
         self.0.requests.lock().unwrap().clear();
+        self.fail_next("", 0);
+        self.clear_input();
     }
 
     pub fn set_video_fails(&self, fails: bool) {
@@ -94,6 +101,29 @@ impl State {
     /// Requests for `path` since the last `set`, unanswered ones included.
     pub fn requests(&self, path: &str) -> usize {
         self.0.requests.lock().unwrap().get(path).copied().unwrap_or(0)
+    }
+
+    /// The `list` ("keys" or "events") of every request to `path` that did not fail, in order.
+    pub fn input(&self, path: &str, list: &str) -> Vec<Value> {
+        let input = self.0.input.lock().unwrap();
+        input.iter().filter(|(p, _)| p == path).flat_map(|(_, body)| body[list].as_array().cloned().unwrap_or_default()).collect()
+    }
+
+    pub fn clear_input(&self) {
+        self.0.input.lock().unwrap().clear();
+    }
+
+    /// Fails the next `count` requests to `path`.
+    pub fn fail_next(&self, path: &str, count: u32) {
+        *self.0.fail.lock().unwrap() = (path.to_owned(), count);
+    }
+
+    /// Whether a request to `path` is one to fail.
+    fn fails(&self, path: &str) -> bool {
+        let mut fail = self.0.fail.lock().unwrap();
+        let fails = fail.0 == path && fail.1 > 0;
+        fail.1 -= u32::from(fails);
+        fails
     }
 }
 
@@ -233,11 +263,19 @@ fn handle(mut stream: TcpStream, dist: &Path, state: &State, jpeg: &[u8]) -> std
         return respond(&mut stream, "401 Unauthorized", None, b"");
     }
 
+    if state.fails(path) {
+        return respond(&mut stream, "500 Internal Server Error", None, b"");
+    }
     match path {
         "/kvm/screen.webrtc" if flags.h264.load(Ordering::SeqCst) => {
             let _open = Open::new(&flags.screen_streams);
             stream.write_all(b"HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Type: application/x-usbkvm-webrtc\r\n\r\n")?;
             hold_stream(&mut stream, flags)
+        }
+        "/kvm/keyboard" | "/kvm/pointer" if method == "POST" => {
+            let body = serde_json::from_slice(&body).unwrap_or_default();
+            flags.input.lock().unwrap().push((path.to_owned(), body));
+            respond(&mut stream, "204 No Content", None, b"")
         }
         "/kvm/screen.webrtc" => respond(&mut stream, "404 Not Found", None, b""),
         "/kvm/screen.mjpeg" if flags.video_fails.load(Ordering::SeqCst) => respond(&mut stream, "503 Service Unavailable", None, b""),

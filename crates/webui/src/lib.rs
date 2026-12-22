@@ -2,19 +2,21 @@
 //! into `target/web/kvm` next to `viewer.html` and its styles, and the daemon embeds that.
 //! The API types are the daemon's own (`usbkvm-api`).
 //!
-//! The logic that needs no browser (keys and layouts, the keyboard request queue, merging
-//! mouse moves, when to fall back to JPEG) is tested natively with `cargo test`.
+//! The logic that needs no browser (keys and layouts, the input request queues, mouse
+//! positions and the wheel, when to fall back to JPEG) is tested natively with `cargo test`.
 
 pub mod api;
 pub mod dom;
 pub mod http;
 pub mod idle;
-pub mod key_queue;
+pub mod input_queue;
 pub mod keys;
 pub mod lock;
 pub mod notice;
 pub mod overlay;
+pub mod phone_keyboard;
 pub mod pi_settings;
+pub mod pointer;
 #[cfg(feature = "contrast-probe")]
 pub mod probe;
 pub mod settings;

@@ -3,7 +3,7 @@
 //! `/kvm/*` API, opens each view and state in headless Chrome and fails when a text is under
 //! 4.5:1 (3:1 when large) or a field, select or switch is under 3:1 against what surrounds it.
 //! Then it checks how the page behaves when streams end, tabs hide or requests fail
-//! (`behavior.rs`).
+//! (`behavior.rs`), and the requests that keys, mouse and touches send (`input.rs`).
 //! `--dist DIR` checks an already built web UI with the probe instead.
 //! `--screenshots DIR` also saves the desktop, phone and settings views as PNGs.
 //!
@@ -11,6 +11,7 @@
 
 mod behavior;
 mod chrome;
+mod input;
 mod mock;
 
 use std::path::{Path, PathBuf};
@@ -474,6 +475,7 @@ pub fn run(args: &[String]) -> Res<()> {
         return Err(format!("{failures} contrast failures"));
     }
     let behaviors = behavior::check_all(&browser, &origin, &state)?;
-    println!("contrast and layout ok in {} views in light and dark, and {behaviors} behaviors", views.len());
+    let inputs = input::run(&browser, &origin, &state)?;
+    println!("contrast and layout ok in {} views in light and dark, {behaviors} behaviors and {inputs} input checks", views.len());
     Ok(())
 }

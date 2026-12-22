@@ -18,7 +18,7 @@ cargo install wasm-bindgen-cli --version 0.2.130 --locked   # the version of the
 cargo xtask web                          # target/web (the web UI as WebAssembly), embedded at compile time
 cargo test --workspace                   # daemon, API types and the web UI's logic (keys, layouts, input queues)
 cargo fmt --all --check && cargo clippy --workspace --all-targets   # formatting and lints
-cargo xtask contrast                     # contrast, layout and behavior in headless Chrome (CHROME=/path if needed)
+cargo xtask contrast                     # contrast, layout, behavior and input in headless Chrome (CHROME=/path if needed)
 cargo xtask contrast --screenshots DIR   # also save desktop, phone and settings PNGs
 ```
 

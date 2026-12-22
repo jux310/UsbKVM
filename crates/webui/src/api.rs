@@ -1,42 +1,23 @@
 //! The `/kvm/*` calls of the web UI: keyboard and mouse input, USB, server info, Wi-Fi,
 //! password and the events long-poll.
 
-use std::cell::{Cell, RefCell};
-use std::rc::Rc;
+use std::cell::RefCell;
 
 use usbkvm_api::{
     AgentsPauseRequest, AgentsStateResponse, Event, KeyEvent, KeyboardEventRequest, KeyboardLedsResponse, KvmInfoResponse, PasswordRequest, PointerEventItem,
     PointerEventRequest, PointerType, QueueCreatedResponse, UsbStateResponse, WifiAddRequest, WifiNetworksResponse, WifiRemoveRequest, WifiScanResponse,
 };
 
-use crate::dom::{console_error, sleep, spawn};
+use crate::dom::console_error;
 use crate::http::{Req, Res, check_ok, check_status, fetch, get_json, post_json, query, read_json, to_json};
-use crate::key_queue::KeyQueue;
 
 // ---- keyboard ----
 
-thread_local! {
-    static KEYS: Rc<KeyQueue> = KeyQueue::new(
-        Box::new(|request| Box::pin(post_keyboard(request))),
-        Box::new(spawn),
-    );
-}
-
-async fn post_keyboard(request: KeyboardEventRequest) -> Res<()> {
-    let response = fetch("/kvm/keyboard", Req { method: Some("POST"), json: Some(to_json(&request)), ..Default::default() }).await?;
+/// Sends keys to the host; `outlives_page` for the request of a page that is going.
+pub async fn send_keyboard(events: Vec<KeyEvent>, outlives_page: bool) -> Res<()> {
+    let request = KeyboardEventRequest { keys: events.into_iter().map(Some).collect(), reset: None };
+    let response = fetch("/kvm/keyboard", Req { method: Some("POST"), json: Some(to_json(&request)), keepalive: outlives_page, ..Default::default() }).await?;
     check_ok(&response).await
-}
-
-/// Sends `events` after those of earlier calls (see [`KeyQueue::send`]).
-pub async fn send_keyboard(events: Vec<KeyEvent>) -> Res<()> {
-    let queue = KEYS.with(Rc::clone);
-    queue.send(events).await
-}
-
-/// Releases every key on the host.
-pub async fn reset_keyboard() -> Res<()> {
-    let queue = KEYS.with(Rc::clone);
-    queue.reset().await
 }
 
 pub async fn keyboard_leds() -> Res<KeyboardLedsResponse> {
@@ -47,105 +28,21 @@ pub async fn keyboard_leds() -> Res<KeyboardLedsResponse> {
 
 // ---- pointer ----
 
-#[derive(Default)]
-struct PointerQueue {
-    boot: RefCell<Vec<PointerEventItem>>,
-    absolute: RefCell<Vec<PointerEventItem>>,
-    sending: Cell<bool>,
+/// Sends events of the mouse `kind`, which the host must have (it is never switched);
+/// `outlives_page` for the request of a page that is going.
+pub async fn send_pointer(kind: PointerType, events: Vec<PointerEventItem>, outlives_page: bool) -> Res<()> {
+    post_pointer(PointerEventRequest { kind, events: events.into_iter().map(Some).collect(), reset: None, switch: None }, outlives_page).await
 }
 
-impl PointerQueue {
-    fn pending(&self, kind: PointerType) -> &RefCell<Vec<PointerEventItem>> {
-        match kind {
-            PointerType::BootMouse => &self.boot,
-            PointerType::AbsoluteMouse => &self.absolute,
-        }
-    }
+/// Makes `kind` the mouse the host sees (a re-plug).
+pub async fn switch_pointer(kind: PointerType) -> Res<()> {
+    let release = PointerEventItem { left: Some(false), ..Default::default() };
+    post_pointer(PointerEventRequest { kind, events: vec![Some(release)], reset: Some(true), switch: Some(true) }, false).await
 }
 
-thread_local! {
-    static POINTER: Rc<PointerQueue> = Rc::new(PointerQueue::default());
-}
-
-/// Sends pointer events of the mouse `kind`: events that come while a request is on its way
-/// go together in the next one (relative moves merged).
-pub async fn send_pointer(kind: PointerType, events: Vec<PointerEventItem>) -> Res<()> {
-    let queue = POINTER.with(Rc::clone);
-    queue.pending(kind).borrow_mut().extend(events);
-    while queue.sending.get() {
-        sleep(1).await;
-    }
-    let mut events = std::mem::take(&mut *queue.pending(kind).borrow_mut());
-    if events.is_empty() {
-        return Ok(());
-    }
-    queue.sending.set(true);
-    if kind == PointerType::BootMouse {
-        merge_relative_moves(&mut events);
-    }
-    let result = post_pointer(PointerEventRequest { kind, events: events.into_iter().map(Some).collect(), reset: None, switch: None }).await;
-    queue.sending.set(false);
-    result
-}
-
-/// Releases the buttons with a reset; with `switch`, also makes `kind` the mouse the host
-/// sees (a re-plug).
-pub async fn reset_pointer(kind: PointerType, switch: bool) -> Res<()> {
-    let queue = POINTER.with(Rc::clone);
-    while !queue.pending(kind).borrow().is_empty() {
-        sleep(10).await;
-    }
-    post_pointer(PointerEventRequest {
-        kind,
-        events: vec![Some(PointerEventItem { left: Some(false), ..Default::default() })],
-        reset: Some(true),
-        switch: switch.then_some(true),
-    })
-    .await
-}
-
-/// Releases every button with an ordinary event, not a reset: it can never switch the mouse
-/// type, even from a tab that has not seen a change made in another one.
-pub async fn release_pointer(kind: PointerType) -> Res<()> {
-    send_pointer(kind, vec![PointerEventItem { left: Some(false), middle: Some(false), right: Some(false), ..Default::default() }]).await
-}
-
-async fn post_pointer(request: PointerEventRequest) -> Res<()> {
-    let response = fetch("/kvm/pointer", Req { method: Some("POST"), json: Some(to_json(&request)), ..Default::default() }).await?;
+async fn post_pointer(request: PointerEventRequest, outlives_page: bool) -> Res<()> {
+    let response = fetch("/kvm/pointer", Req { method: Some("POST"), json: Some(to_json(&request)), keepalive: outlives_page, ..Default::default() }).await?;
     check_ok(&response).await
-}
-
-/// Consecutive relative moves added up while each axis stays within ±127.
-pub fn merge_relative_moves(events: &mut Vec<PointerEventItem>) {
-    let is_move = |e: &PointerEventItem| {
-        e.x.is_some() && e.y.is_some() && e.left.is_none() && e.middle.is_none() && e.right.is_none() && e.wheel.is_none() && e.delay.is_none()
-    };
-    let mut i = 1;
-    while i < events.len() {
-        let (previous, current) = (&events[i - 1], &events[i]);
-        if is_move(previous) && is_move(current) {
-            let x = previous.x.unwrap() + current.x.unwrap();
-            let y = previous.y.unwrap() + current.y.unwrap();
-            if x.abs() <= 127 && y.abs() <= 127 {
-                events[i - 1].x = Some(x);
-                events[i - 1].y = Some(y);
-                events.remove(i);
-                continue;
-            }
-        }
-        i += 1;
-    }
-}
-
-/// One wheel notch per event, up for a negative delta, in every delta mode.
-pub fn wheel_amount(delta: f64) -> i8 {
-    if delta < 0.0 {
-        1
-    } else if delta > 0.0 {
-        -1
-    } else {
-        0
-    }
 }
 
 // ---- USB, info, agents ----
@@ -236,30 +133,5 @@ pub async fn poll_events(queue_id: &RefCell<Option<String>>, on_event: impl Fn(E
                 *queue_id.borrow_mut() = Some(created.queue_id);
             }
         }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn moved(x: i16, y: i16) -> PointerEventItem {
-        PointerEventItem { x: Some(x), y: Some(y), ..Default::default() }
-    }
-
-    #[test]
-    fn relative_moves_are_merged_within_range() {
-        let click = PointerEventItem { left: Some(true), ..Default::default() };
-        let mut events = vec![moved(100, 0), moved(20, 5), moved(10, 0), click.clone(), moved(1, 1)];
-        merge_relative_moves(&mut events);
-        assert_eq!(events, [moved(120, 5), moved(10, 0), click, moved(1, 1)]);
-    }
-
-    #[test]
-    fn wheel_events_in_every_delta_mode() {
-        assert_eq!(wheel_amount(-3.0), 1);
-        assert_eq!(wheel_amount(2.0), -1);
-        assert_eq!(wheel_amount(1.0), -1);
-        assert_eq!(wheel_amount(0.0), 0);
     }
 }
