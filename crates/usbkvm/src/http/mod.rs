@@ -430,7 +430,7 @@ pub fn bad_request_text(message: &str) -> Response {
 }
 
 /// Reads a request body: needs a Content-Length (411), above 0 (400) and at most
-/// `max` bytes (413).
+/// `max` bytes (413), within [`server::REQUEST_TIMEOUT`] (408).
 #[allow(clippy::result_large_err)]
 pub async fn read_body(req: Request, max: usize) -> Result<Bytes, Response> {
     let length = match req.headers().get(header::CONTENT_LENGTH) {
@@ -447,7 +447,10 @@ pub async fn read_body(req: Request, max: usize) -> Result<Bytes, Response> {
         return Err(status(StatusCode::PAYLOAD_TOO_LARGE));
     }
     let body = http_body_util::Limited::new(req.into_body(), max);
-    match body.collect().await {
+    let Ok(read) = tokio::time::timeout(server::REQUEST_TIMEOUT, body.collect()).await else {
+        return Err(status(StatusCode::REQUEST_TIMEOUT));
+    };
+    match read {
         Ok(collected) => {
             let bytes = collected.to_bytes();
             if bytes.len() as i64 != length {

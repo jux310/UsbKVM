@@ -168,8 +168,10 @@ impl Auth {
 
     /// The stored password, read again first if the file changed (one `stat` per call).
     fn stored(&self) -> Stored {
-        let id = self.file.as_deref().and_then(file_id);
+        // Locked before the `stat`: one from before a new password would make that password's
+        // state, and the session of the browser that set it, look out of date.
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let id = self.file.as_deref().and_then(file_id);
         if self.file.is_some() && id != state.file_id {
             *state = State::new(read_stored(self.file.as_deref()), id);
         }
@@ -648,6 +650,30 @@ mod tests {
         }
         *auth.state.lock().unwrap() = State::new(new, None);
         assert!(login.await.unwrap().is_err());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_request_during_a_password_change_keeps_the_new_session() {
+        let dir = std::env::temp_dir().join(format!("usbkvm-auth-{}", uuid::Uuid::new_v4().simple()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("password");
+        let auth = Auth::load(Some(file.clone()));
+        let (line, new) = hash("changed").unwrap();
+        let session = [7; 32];
+        std::thread::scope(|scope| {
+            // Another request, while the new file and its state take over (as at the end of
+            // `set`) and the browser that sent it gets its session.
+            let mut state = auth.state.lock().unwrap();
+            let request = scope.spawn(|| auth.enabled());
+            std::thread::sleep(Duration::from_millis(50));
+            std::fs::write(&file, line).unwrap();
+            *state = State::new(new, file_id(&file));
+            state.sessions.push((session, Instant::now()));
+            drop(state);
+            assert!(request.join().unwrap());
+        });
+        assert!(auth.session_valid(&session));
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
