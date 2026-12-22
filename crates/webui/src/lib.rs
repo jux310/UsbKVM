@@ -3,7 +3,7 @@
 //! The API types are the daemon's own (`usbkvm-api`).
 //!
 //! The logic that needs no browser (keys and layouts, the keyboard request queue, merging
-//! mouse moves) is tested natively with `cargo test`.
+//! mouse moves, when to fall back to JPEG) is tested natively with `cargo test`.
 
 pub mod api;
 pub mod dom;

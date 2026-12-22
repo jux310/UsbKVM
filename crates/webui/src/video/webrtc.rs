@@ -18,7 +18,7 @@ use web_sys::{AbortController, AbortSignal, CanvasRenderingContext2d, HtmlCanvas
 
 use super::{BodyReader, Hooks, VideoError, u32_le};
 use crate::dom::{Interval, Listener, call_method, document, error_message, ignore, listener, now};
-use crate::http::{Req, content_type, fetch, status_text};
+use crate::http::{Req, check_ok, content_type, fetch, status_text};
 
 pub const URL: &str = "/kvm/screen.webrtc";
 pub const CONTENT_TYPE: &str = "application/x-usbkvm-webrtc";
@@ -104,16 +104,19 @@ pub async fn stream(canvas: &HtmlCanvasElement, options: Options<'_>) -> Result<
 
     let offer = session.offer().await?;
     let body = serde_json::json!({ "sdp": offer }).to_string();
-    let response = fetch(URL, Req { method: Some("POST"), json: Some(body), signal: Some(&signal), no_store: true, ..Default::default() }).await?;
+    let response = fetch(URL, Req { method: Some("POST"), json: Some(body), signal: Some(&signal), no_store: true, ..Default::default() })
+        .await
+        .map_err(VideoError::Unreachable)?;
     let status = response.status();
     if matches!(status, 404 | 405 | 501) {
         if let Some(body) = response.body() {
             ignore(&body.cancel());
         }
         return Err(VideoError::Unavailable(format!("The server offers no H.264 stream ({status})")));
-    } else if !response.ok() {
-        let reason = crate::http::text(&response).await.unwrap_or_default();
-        return Err(VideoError::Other(if reason.is_empty() { status_text(&response) } else { reason }));
+    } else if let Err(e) = check_ok(&response).await {
+        // A proxy answers these for a server that is away; the server itself gives a reason.
+        let from_proxy = matches!(status, 502..=504) && e == status_text(&response);
+        return Err(if from_proxy { VideoError::Unreachable(e) } else { VideoError::Other(e) });
     } else if content_type(&response) != CONTENT_TYPE {
         return Err(VideoError::Other("Received invalid content type from server".into()));
     }
@@ -130,7 +133,6 @@ pub async fn stream(canvas: &HtmlCanvasElement, options: Options<'_>) -> Result<
     .ok_or_else(|| VideoError::Other("The server ended the stream before answering".into()))?;
     session.answer(&answer).await?;
 
-    (options.hooks.on_ready)().await;
     let _stats_timer = session.stats_timer(options.on_stats.clone());
     // The server sends a frame at least once a second (an unchanged one on a still screen):
     // none drawn for STALL_MS on a visible page means the decoder or the session hangs while
@@ -148,8 +150,7 @@ pub async fn stream(canvas: &HtmlCanvasElement, options: Options<'_>) -> Result<
         Interval::new(1000, move || {
             let frames = state.borrow().stats.frames;
             let now = now();
-            let hidden = Reflect::get(&document(), &"hidden".into()).ok().and_then(|h| h.as_bool()).unwrap_or(false);
-            if frames != last.get().0 || hidden {
+            if frames != last.get().0 || document().hidden() {
                 last.set((frames, now));
             } else if frames > 0 && now - last.get().1 > STALL_MS {
                 stalled.set(true);

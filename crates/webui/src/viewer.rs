@@ -18,7 +18,7 @@ use web_sys::{
 use crate::api;
 use crate::dom::{
     CAPTURE, CAPTURE_ACTIVE, Opts, await_if_promise, body, by_id, call_method, clear_timeout, close_drop, confirm, console_error, console_warn, debug,
-    document, error_message, error_name, has_touchscreen, ignore, init_drop, js_num, lock_scroll_temporarily, media_matches, now, on, on_async_click,
+    document, error_message, error_name, has_touchscreen, ignore, init_drop, listener, lock_scroll_temporarily, media_matches, now, on, on_async_click,
     on_touch_click, query_all, set_timeout, sleep, spawn, targets, toggle_class, window,
 };
 use crate::http::{Req, Res, fetch};
@@ -27,11 +27,13 @@ use crate::notice;
 use crate::overlay::{self, on_screen_size_changed};
 use crate::pi_settings;
 use crate::settings;
-use crate::video::{Hooks, VideoError, mjpeg, webrtc};
+use crate::video::{H264, Hooks, VideoError, mjpeg, webrtc};
 
 const REPLUG_WARNING: &str = "Rapid USB re-plugs can hang Windows: wait a few minutes between them.";
 /// A stream that has not painted its first frame by then counts as failed.
 const FIRST_FRAME_TIMEOUT_MS: i32 = 10000;
+/// A page hidden for this long stops its stream: switching tabs back sooner needs no new one.
+const HIDDEN_STREAM_MS: i32 = 30000;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Codec {
@@ -49,22 +51,15 @@ enum Active {
 struct Video {
     abort: AbortController,
     /// None: the server's default
-    quality: Option<f64>,
+    quality: Option<u8>,
     /// None: the server's default
     subsampling: Option<String>,
     codec: Codec,
-    /// The stream running now
+    /// The stream running now, or the last one while the next waits
     active: Option<Active>,
-    /// Why H.264 cannot be used on this page, once found out
-    h264_unavailable: String,
-    /// H.264 streams in a row that failed or ended before showing a frame
-    h264_failures: u32,
+    h264: H264,
     /// Ends the wait before the next attempt after a failure
     retry_now: Option<Function>,
-}
-
-fn h264_unsupported_reason() -> String {
-    webrtc::unsupported_reason().unwrap_or_default()
 }
 
 /// Touch gestures on the screen: taps click, a long press right-clicks, tap and drag drags.
@@ -124,6 +119,8 @@ struct App {
     video_live: Cell<bool>,
     usb_attached: Cell<bool>,
     video: RefCell<Video>,
+    /// Keeps this computer's screen on while the video runs.
+    wake_lock: RefCell<Option<JsValue>>,
     keyboard_down: RefCell<HashSet<u8>>,
     /// Modifiers released on the remote computer for a paste: their key-up is not sent again.
     released_for_paste: RefCell<HashSet<u8>>,
@@ -202,10 +199,10 @@ impl App {
                 subsampling: None,
                 codec: Codec::Auto,
                 active: None,
-                h264_unavailable: h264_unsupported_reason(),
-                h264_failures: 0,
+                h264: H264::new(webrtc::unsupported_reason()),
                 retry_now: None,
             }),
+            wake_lock: RefCell::new(None),
             keyboard_down: RefCell::new(HashSet::new()),
             released_for_paste: RefCell::new(HashSet::new()),
             paste_requested_at: Cell::new(0.0),
@@ -229,6 +226,15 @@ impl App {
 
     fn abort_video(&self) {
         self.video.borrow().abort.abort();
+    }
+
+    /// Connects again at once, with the current settings.
+    fn restart_video(&self) {
+        self.abort_video();
+        let retry = self.video.borrow_mut().retry_now.take();
+        if let Some(retry) = retry {
+            let _ = retry.call0(&JsValue::NULL);
+        }
     }
 
     fn video_aborted(&self) -> bool {
@@ -266,11 +272,10 @@ fn set_video_codec_status(codec: &str, detail: Option<&str>) {
     by_id::<HtmlDivElement>("videoStatsDetail").set_text_content(detail);
     let reason = {
         let video = a.video.borrow();
-        if codec.starts_with("JPEG") && video.codec != Codec::Jpeg { video.h264_unavailable.clone() } else { String::new() }
+        video.h264.unavailable().filter(|_| codec.starts_with("JPEG") && video.codec != Codec::Jpeg).map(describe_h264_problem)
     };
-    let problem = if reason.is_empty() { String::new() } else { describe_h264_problem(&reason) };
-    a.video_codec_warning_text.set_text_content(Some(&capitalize(&problem)));
-    toggle_class(&a.video_codec_warning, "hidden", reason.is_empty());
+    a.video_codec_warning_text.set_text_content(reason.as_deref().map(capitalize).as_deref());
+    toggle_class(&a.video_codec_warning, "hidden", reason.is_none());
 }
 
 fn describe_h264_problem(reason: &str) -> String {
@@ -1008,19 +1013,16 @@ fn init() {
     });
     on(&a.mjpeg_quality_input, "input", Opts::default(), |_: Event| set_quality_range(&app().mjpeg_quality_input.value()));
 
-    settings::link_input("jpegQuality", &a.mjpeg_quality_input, |value, done| {
-        let number = value.as_number();
-        set_quality_range(&js_num(number));
-        if done {
-            let a = app();
-            let restart = {
-                let mut video = a.video.borrow_mut();
-                video.quality = Some(number);
-                video.active == Some(Active::Jpeg)
-            };
-            if restart {
-                a.abort_video();
-            }
+    settings::link_number("jpegQuality", &a.mjpeg_quality_input, 1..=100, |quality| {
+        let a = app();
+        set_quality_range(&quality.to_string());
+        let restart = {
+            let mut video = a.video.borrow_mut();
+            video.quality = Some(quality);
+            video.active == Some(Active::Jpeg)
+        };
+        if restart {
+            a.restart_video();
         }
     });
 
@@ -1032,7 +1034,7 @@ fn init() {
             video.active == Some(Active::Jpeg)
         };
         if restart {
-            a.abort_video();
+            a.restart_video();
         }
     });
 
@@ -1046,10 +1048,9 @@ fn init() {
                 _ => Codec::Auto,
             };
             // Choosing a codec again retries H.264.
-            video.h264_unavailable = h264_unsupported_reason();
-            video.h264_failures = 0;
+            video.h264 = H264::new(webrtc::unsupported_reason());
         }
-        a.abort_video();
+        a.restart_video();
     });
 
     settings::link_visibility_toggle("showToolPanel", &a.toolbar_handle, &a.toolbar_panel, "closed", |_| {
@@ -1082,12 +1083,8 @@ fn init() {
 
     on(&a.retry_video_button, "click", Opts::default(), |_: Event| {
         let a = app();
-        a.video.borrow_mut().h264_failures = 0;
-        a.abort_video();
-        let retry = a.video.borrow_mut().retry_now.take();
-        if let Some(retry) = retry {
-            let _ = retry.call0(&JsValue::NULL);
-        }
+        a.video.borrow_mut().h264 = H264::new(webrtc::unsupported_reason());
+        a.restart_video();
     });
 
     for name in ["contextmenu", "cut", "copy", "drop", "dragover"] {
@@ -1500,7 +1497,56 @@ async fn request_wake_lock() -> Option<JsValue> {
     }
 }
 
-/// Waits `ms`, or less when the Retry button is clicked.
+/// Keeps this computer's screen on while the video is live. Browsers drop the lock when the
+/// page hides, so it is asked for again when it shows.
+async fn hold_wake_lock() {
+    if let Some(lock) = request_wake_lock().await {
+        let a = app();
+        release_wake_lock(if a.video_live.get() { a.wake_lock.replace(Some(lock)) } else { Some(lock) });
+    }
+}
+
+fn release_wake_lock(lock: Option<JsValue>) {
+    if let Some(lock) = lock
+        && let Ok(released) = call_method(&lock, "release", &[])
+        && let Ok(promise) = released.dyn_into::<Promise>()
+    {
+        ignore(&promise);
+    }
+}
+
+/// Stops the stream while the page is hidden (nobody sees it, and a hidden page draws no
+/// H.264 frame): at once when it shows nothing yet, else after [`HIDDEN_STREAM_MS`].
+fn stop_video_while_hidden() {
+    let timer = Cell::new(0);
+    on(&document(), "visibilitychange", Opts::default(), move |_: Event| {
+        clear_timeout(timer.replace(0));
+        let a = app();
+        if !document().hidden() {
+            if a.video_live.get() {
+                spawn(hold_wake_lock());
+            }
+        } else if a.video_live.get() {
+            timer.set(set_timeout(HIDDEN_STREAM_MS, || app().abort_video()));
+        } else {
+            a.abort_video();
+        }
+    });
+}
+
+async fn wait_until_shown() {
+    while document().hidden() {
+        let mut _shown = None;
+        let changed = Promise::new(&mut |resolve, _| {
+            _shown = Some(listener(&document(), "visibilitychange", Opts::default(), move |_: Event| {
+                let _ = resolve.call0(&JsValue::NULL);
+            }));
+        });
+        let _ = JsFuture::from(changed).await;
+    }
+}
+
+/// Waits `ms`, or less when the video is restarted.
 async fn wait_for_retry(ms: i32) {
     let promise = Promise::new(&mut |resolve, _| {
         app().video.borrow_mut().retry_now = Some(resolve.clone());
@@ -1512,22 +1558,11 @@ async fn wait_for_retry(ms: i32) {
     app().video.borrow_mut().retry_now = None;
 }
 
-/// Keeps a screen stream running: H.264 when it can, else JPEG, reconnecting after a failure
-/// with a growing wait.
+/// Keeps a screen stream running while the page shows: H.264 when it can, else JPEG,
+/// reconnecting after a failure with a growing wait.
 async fn run_video() {
     let a = app();
-    let wake: Rc<RefCell<Option<JsValue>>> = Rc::new(RefCell::new(None));
-    let release_wake = {
-        let wake = wake.clone();
-        move || {
-            if let Some(lock) = wake.borrow_mut().take()
-                && let Ok(released) = call_method(&lock, "release", &[])
-                && let Ok(promise) = released.dyn_into::<Promise>()
-            {
-                ignore(&promise);
-            }
-        }
-    };
+    stop_video_while_hidden();
     // Streams in a row that ended or failed before showing a frame: the retry waits longer each time.
     let failures = Rc::new(Cell::new(0u32));
     let ever_live = Rc::new(Cell::new(false));
@@ -1535,16 +1570,6 @@ async fn run_video() {
     let first_frame_timer = Rc::new(Cell::new(0));
 
     let hooks = Hooks {
-        on_ready: {
-            let wake = wake.clone();
-            Rc::new(move || {
-                let wake = wake.clone();
-                Box::pin(async move {
-                    let lock = request_wake_lock().await;
-                    *wake.borrow_mut() = lock;
-                })
-            })
-        },
         on_first_frame: {
             let (failures, ever_live, got_frame, first_frame_timer) = (failures.clone(), ever_live.clone(), got_frame.clone(), first_frame_timer.clone());
             Rc::new(move || {
@@ -1553,8 +1578,14 @@ async fn run_video() {
                 ever_live.set(true);
                 failures.set(0);
                 let a = app();
-                a.video.borrow_mut().h264_failures = 0;
+                {
+                    let mut video = a.video.borrow_mut();
+                    if video.active == Some(Active::H264) {
+                        video.h264.on_frame();
+                    }
+                }
                 a.video_live.set(true);
+                spawn(hold_wake_lock());
                 set_video_failed(false, None);
                 set_attr(&body(), "data-video-state", Some("live"));
                 update_resolution();
@@ -1567,17 +1598,18 @@ async fn run_video() {
     };
 
     loop {
-        let use_h264 = {
-            let video = a.video.borrow();
-            video.codec != Codec::Jpeg && video.h264_unavailable.is_empty()
-        };
         got_frame.set(false);
         a.video_live.set(false);
         if ever_live.get() {
             // The canvas keeps the last image: say it is not live, and hold pointer input until the new stream paints.
             set_video_retrying();
         }
+        wait_until_shown().await;
 
+        let use_h264 = {
+            let video = a.video.borrow();
+            video.codec != Codec::Jpeg && video.h264.unavailable().is_none()
+        };
         let stalled = Rc::new(Cell::new(false));
         let controller = AbortController::new().expect("AbortController");
         a.video.borrow_mut().abort = controller.clone();
@@ -1640,8 +1672,11 @@ async fn run_video() {
         };
 
         clear_timeout(first_frame_timer.get());
-        release_wake();
         a.video_live.set(false);
+        release_wake_lock(a.wake_lock.take());
+        if !use_h264 && (stalled.get() || !a.video_aborted()) {
+            a.video.borrow_mut().h264.on_jpeg_end(webrtc::unsupported_reason());
+        }
         match result {
             Ok(()) => {
                 // A stream that ended after showing frames (the server restarted): reconnect
@@ -1653,24 +1688,20 @@ async fn run_video() {
             }
             Err(mut e) => {
                 if stalled.get() {
-                    e = VideoError::Other(format!("{} stream showed no frame in 10 seconds", if use_h264 { "The H.264" } else { "The JPEG" }));
+                    let message = format!("{} stream showed no frame in 10 seconds", if use_h264 { "The H.264" } else { "The JPEG" });
+                    e = if matches!(e, VideoError::Unreachable(_)) { VideoError::Unreachable(message) } else { VideoError::Other(message) };
+                }
+                let failed = stalled.get() || !a.video_aborted();
+                if use_h264 && failed {
+                    let mut video = a.video.borrow_mut();
+                    let auto = video.codec == Codec::Auto;
+                    video.h264.on_failure(&e, auto);
                 }
                 if let VideoError::Unavailable(message) = &e {
-                    // Stays on JPEG for this page; choosing a codec again retries.
+                    // JPEG takes over at once.
                     console_warn(message);
-                    a.video.borrow_mut().h264_unavailable = message.clone();
-                } else if stalled.get() || !a.video_aborted() {
+                } else if failed {
                     console_error(e.message());
-                    {
-                        // Only Auto falls back to JPEG: a codec picked by hand keeps being retried.
-                        let mut video = a.video.borrow_mut();
-                        if use_h264 {
-                            video.h264_failures += 1;
-                            if video.h264_failures >= 3 && video.codec == Codec::Auto {
-                                video.h264_unavailable = "the stream failed 3 times".into();
-                            }
-                        }
-                    }
                     set_video_failed(true, Some(e.message()));
                     failures.set(failures.get() + 1);
                     let wait = (1000u64 << (failures.get() - 1).min(4)).min(10000) as i32;
@@ -1689,7 +1720,7 @@ async fn stream_jpeg(signal: &web_sys::AbortSignal, hooks: &Hooks) -> Res<()> {
     };
     let mut params = Vec::new();
     if let Some(quality) = quality {
-        params.push(("quality", js_num(quality)));
+        params.push(("quality", quality.to_string()));
     }
     if let Some(subsampling) = subsampling {
         params.push(("subsampling", subsampling));
