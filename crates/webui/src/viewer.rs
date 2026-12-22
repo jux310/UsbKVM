@@ -1762,34 +1762,23 @@ async fn stream_jpeg(signal: &web_sys::AbortSignal, hooks: &Hooks) -> Res<()> {
 async fn run_server_events() {
     let queue_id = RefCell::new(None);
     loop {
-        let result: Res<()> = async {
-            on_kvm_info(&api::kvm_info().await?);
-            on_usb_state_change(&api::usb_state().await?);
-            on_keyboard_leds_change(&api::keyboard_leds().await?);
-            api::poll_events(
-                &queue_id,
-                |event| {
-                    debug(|| format!("server event {event:?}"));
-                    match event {
-                        KvmEvent::UsbState(state) => on_usb_state_change(&state),
-                        KvmEvent::KeyboardLeds(leds) => on_keyboard_leds_change(&leds),
-                        KvmEvent::AgentsState(state) => on_agents_state(&state),
-                    }
-                },
-                async || {
-                    let refreshed: Res<()> = async {
-                        on_kvm_info(&api::kvm_info().await?);
-                        on_usb_state_change(&api::usb_state().await?);
-                        Ok(())
-                    }
-                    .await;
-                    if let Err(e) = refreshed {
-                        console_error(&e);
-                    }
-                },
-            )
-            .await
-        }
+        let result = api::poll_events(
+            &queue_id,
+            |event| {
+                debug(|| format!("server event {event:?}"));
+                match event {
+                    KvmEvent::UsbState(state) => on_usb_state_change(&state),
+                    KvmEvent::KeyboardLeds(leds) => on_keyboard_leds_change(&leds),
+                    KvmEvent::AgentsState(state) => on_agents_state(&state),
+                }
+            },
+            async || {
+                on_kvm_info(&api::kvm_info().await?);
+                on_usb_state_change(&api::usb_state().await?);
+                on_keyboard_leds_change(&api::keyboard_leds().await?);
+                Ok(())
+            },
+        )
         .await;
         if let Err(e) = result {
             console_error(&e);
