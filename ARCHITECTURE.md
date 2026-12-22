@@ -220,6 +220,9 @@ Notes:
   other command through `Device::process`. A worker stops decoding a transfer ahead once
   its Comp16 pixels would pass 4 MiB (a 1920x1080 frame fits); that
   transfer is applied whole on the commit thread.
+  The buffers of applied transfers (the copy, the pixels, the op list) are used
+  again for the next ones, at most 8 MiB of them, and freed after 2 s without a
+  large transfer.
 - The only `unsafe` is the call into `dldecode::comp16` (bounds asserted).
 - Carry, the same in both decoders (`dldecode::par::MAX_CARRY`): bytes left
   by a transfer, also a whole transfer holding only the start of a command,
