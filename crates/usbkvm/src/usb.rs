@@ -61,15 +61,7 @@ pub fn platform(options: &Options) -> Result<Platform> {
     let udc = options.udc_name()?;
     let gadget = configfs::Gadget::new(&options.gadget);
     let pipeline = Pipeline::new(options);
-    let usb = Arc::new(UsbState {
-        gadget: gadget.clone(),
-        udc,
-        enabled: AtomicBool::new(false),
-        bound: AtomicBool::new(false),
-        suspended: AtomicBool::new(false),
-        driver: Mutex::default(),
-        detached: DETACHED.into(),
-    });
+    let usb = Arc::new(UsbState::new(gadget.clone(), udc, DETACHED.into()));
     let hid = Arc::new(UsbHid::new(usb.clone()));
     Ok(Platform {
         screen: pipeline.clone(),
@@ -114,6 +106,18 @@ pub struct UsbState {
 }
 
 impl UsbState {
+    fn new(gadget: configfs::Gadget, udc: String, detached: PathBuf) -> Self {
+        Self {
+            gadget,
+            udc,
+            enabled: AtomicBool::new(false),
+            bound: AtomicBool::new(false),
+            suspended: AtomicBool::new(false),
+            driver: Mutex::default(),
+            detached,
+        }
+    }
+
     fn forget_detached(&self) {
         let _ = std::fs::remove_file(&self.detached);
     }
@@ -449,8 +453,8 @@ impl Gadget for UsbGadget {
         let receive_detached = detached.clone();
         Ok(GadgetLoops {
             receive: Box::new(move |stop: StopToken| {
-                let restarter = restart::Restarter::new(ep0_fd, stop, check_first_transfer);
-                receive_loop(&mut reader, &mut decoder, restarter, &pipeline, &receive_usb, &receive_hooks, &receive_detached);
+                let mut restarter = restart::Restarter::new(ep0_fd, stop, check_first_transfer);
+                receive_loop(&mut reader, &mut decoder, &mut restarter, &pipeline, &receive_usb, &receive_hooks, &receive_detached);
                 Ok(())
             }),
             control: Box::new(move |stop: StopToken| {
@@ -525,7 +529,7 @@ impl ErrorLog {
 fn receive_loop(
     reader: &mut BulkReader,
     decoder: &mut Decoder,
-    mut restarter: restart::Restarter,
+    restarter: &mut restart::Restarter,
     pipeline: &Pipeline,
     usb: &UsbState,
     hooks: &Hooks,
@@ -568,9 +572,7 @@ fn receive_loop(
                 read_errors.report(|n| format!("USB read failed ({n} so far), resubmitting: {e}"));
             }
             if host_gone(&e) {
-                // Nothing more comes of a command the host left unfinished: the next bytes
-                // are the first of a new session.
-                decoder.discard_carry();
+                restarter.host_gone(decoder);
             }
             if errno(&e) != ESHUTDOWN {
                 // A read that keeps failing would otherwise spin a core.
@@ -762,16 +764,8 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("usbkvm-detached-{}", std::process::id()));
         std::fs::create_dir_all(dir.join("udc")).unwrap();
         std::fs::write(dir.join("UDC"), "\n").unwrap();
-        let usb = UsbState {
-            gadget: configfs::Gadget::new(&dir),
-            // Absolute, so it stands for the directory in /sys/class/udc.
-            udc: dir.join("udc").to_str().unwrap().to_owned(),
-            enabled: AtomicBool::new(false),
-            bound: AtomicBool::new(false),
-            suspended: AtomicBool::new(false),
-            driver: Mutex::default(),
-            detached: dir.join("detached"),
-        };
+        // An absolute path stands for the directory in /sys/class/udc.
+        let usb = UsbState::new(configfs::Gadget::new(&dir), dir.join("udc").to_str().unwrap().to_owned(), dir.join("detached"));
         usb.soft_connect(false).unwrap();
         assert!(usb.detached.exists());
         usb.soft_connect(true).unwrap();

@@ -405,9 +405,9 @@ answered from copies taken at start, without the device lock the decoder holds; 
 requests go to `displaylink::Device::control` (OUT data read first; unknown encryption
 keys logged); unhandled ones get the FunctionFS default (ZLP or status stage). Mouse
 switching rebinds whenever the gadget was bound, also after a failed relink. Each FunctionFS state change updates bound/enabled and
-reports the UDC state to `Hooks::usb_state`. The receive loop queues the 8 reads at
-start, then while the function is enabled and bound takes each transfer (the reader has
-already queued the next read), records it and hands it to the decoder; read errors are
+reports the UDC state to `Hooks::usb_state`. While the function is
+enabled and bound, the receive loop keeps 8 reads queued and takes each transfer (the reader
+has already queued the next read), records it and hands it to the decoder; read errors are
 resubmitted by `BulkReader` and logged at most every 5 s (ESHUTDOWN only with debug
 logging), decode errors arrive as device events and are logged by the pipeline. The
 keyboard LED monitor reads `hid.bkb`'s node on its own thread. On stop the receive loop
